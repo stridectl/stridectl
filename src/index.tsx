@@ -1,0 +1,239 @@
+import React, { useEffect, useState } from "react";
+import { Command } from "commander";
+import { Box, Text, render } from "ink";
+import { ConfirmInput } from "@inkjs/ui";
+import { createOpencodeClient } from "@opencode-ai/sdk";
+import { compileAllProfiles } from "./adapters/opencode.js";
+import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
+import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
+import {
+  launchOpenCodeServer,
+  prepareOpenCodeSpawn,
+  type SpawnPlan,
+} from "./runtime/spawner.js";
+
+function DoctorView({ report }: { report: DiscoveryReport }) {
+  return (
+    <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
+      <Text bold color="cyan">stridectl doctor (offline)</Text>
+      <Text>OS: {report.os.platform} ({report.os.arch})</Text>
+      <Box marginTop={1} flexDirection="column">
+        <Text bold>Runtime Managers:</Text>
+        {Object.entries(report.managers).map(([name, loc]) => (
+          <Text key={name}>  • {name}: {loc ?? "not found"}</Text>
+        ))}
+      </Box>
+      <Box marginTop={1} flexDirection="column">
+        <Text bold>AI CLIs:</Text>
+        {Object.entries(report.tools).map(([name, loc]) => (
+          <Text key={name}>  • {name}: {loc ?? "not installed"}</Text>
+        ))}
+      </Box>
+    </Box>
+  );
+}
+
+function LauncherView({
+  attachUrl,
+  spawnRequested,
+  profile,
+  autoConfirm,
+  dryRun,
+}: {
+  attachUrl?: string;
+  spawnRequested?: boolean;
+  profile?: string;
+  autoConfirm?: boolean;
+  dryRun?: boolean;
+}) {
+  const [status, setStatus] = useState("Initializing...");
+  const [plan, setPlan] = useState<SpawnPlan | null>(null);
+  const [awaitingConfirm, setAwaitingConfirm] = useState(false);
+
+  const executeSpawn = (resolvedPlan: SpawnPlan) => {
+    if (dryRun) {
+      setStatus(
+        `[dry-run] Would spawn ${resolvedPlan.binary} ${resolvedPlan.args.join(" ")} (OPENCODE_CONFIG_DIR=${resolvedPlan.profileDir})`
+      );
+      return;
+    }
+    const child = launchOpenCodeServer(resolvedPlan);
+    setStatus(`Spawned isolated OpenCode server (PID ${child.pid}) using profile "${profile ?? "default"}"`);
+  };
+
+  useEffect(() => {
+    if (attachUrl) {
+      const client = createOpencodeClient({ baseUrl: attachUrl });
+      client.config
+        .get()
+        .then(() => setStatus(`Attached to OpenCode server at ${attachUrl}`))
+        .catch((err: Error) => setStatus(`Attach failed: ${err.message}`));
+      return;
+    }
+
+    // Hard rule: never auto-spawn unless --spawn is explicitly passed
+    if (spawnRequested) {
+      prepareOpenCodeSpawn({ profile })
+        .then((p) => {
+          setPlan(p);
+          if (autoConfirm || dryRun) {
+            executeSpawn(p);
+          } else {
+            setAwaitingConfirm(true);
+            setStatus("Confirmation required before spawning opencode serve:");
+          }
+        })
+        .catch((err: Error) => setStatus(`Spawn aborted: ${err.message}`));
+      return;
+    }
+
+    discoverEnvironment().then((rep) => {
+      const found = Object.entries(rep.tools)
+        .filter(([, p]) => Boolean(p))
+        .map(([k]) => k);
+      setStatus(
+        found.length
+          ? `Ready (detected: ${found.join(", ")}). Use --url <endpoint> to attach or --spawn to start isolated server.`
+          : "No AI CLIs detected. Run `stridectl doctor` for environment details."
+      );
+    });
+  }, [attachUrl, spawnRequested, profile, autoConfirm, dryRun]);
+
+  return (
+    <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
+      <Text bold color="green">@stridectl/cli</Text>
+      <Text>{status}</Text>
+      {awaitingConfirm && plan && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text>Binary: {plan.binary}</Text>
+          <Text>Profile: {plan.profileDir}</Text>
+          <Box marginTop={1}>
+            <Text color="yellow">Start isolated headless OpenCode server? (y/N) </Text>
+            <ConfirmInput
+              defaultChoice="cancel"
+              onConfirm={() => {
+                setAwaitingConfirm(false);
+                executeSpawn(plan);
+              }}
+              onCancel={() => {
+                setAwaitingConfirm(false);
+                setStatus("Spawn cancelled by user.");
+              }}
+            />
+          </Box>
+        </Box>
+      )}
+    </Box>
+  );
+}
+
+const program = new Command()
+  .name("stridectl")
+  .description("Multi-runtime AI CLI wrapper & team control plane")
+  .version("0.1.0");
+
+program
+  .command("doctor")
+  .description("Run offline OS, runtime manager, and AI CLI discovery")
+  .option("--json", "Output raw JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const report = await discoverEnvironment();
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    render(<DoctorView report={report} />);
+  });
+
+program
+  .command("sync")
+  .description("Compile workspace.yaml into isolated OpenCode, Codex, and Goose profiles offline")
+  .option("-f, --file <path>", "Path to canonical workspace.yaml", "workspace.yaml")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { file: string; json?: boolean }) => {
+    try {
+      const res = await compileAllProfiles(opts.file);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      render(
+        <Box flexDirection="column" padding={1} borderStyle="round" borderColor="green">
+          <Text bold color="green">stridectl sync complete</Text>
+          <Text>Workspace: {res.workspaceName}</Text>
+          <Text>Profile Dir: {res.profileDir}</Text>
+          <Text>Generated: opencode.json, codex/config.toml, goose/config.yaml</Text>
+        </Box>
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Sync failed: ${msg}`);
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command("install <tool>")
+  .description(`Install an AI CLI into ~/.stridectl/bin (${Object.keys(TOOL_CATALOG).join(", ")})`)
+  .option("--dry-run", "Print isolated install plan without downloading packages")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (tool: string, opts: { dryRun?: boolean; json?: boolean }) => {
+    if (!(tool in TOOL_CATALOG)) {
+      console.error(`Unknown tool "${tool}". Available: ${Object.keys(TOOL_CATALOG).join(", ")}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    try {
+      const res = await installTool(tool as ToolSpec["id"], { dryRun: opts.dryRun });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      render(
+        <Box flexDirection="column" padding={1} borderStyle="round" borderColor="yellow">
+          <Text bold color="yellow">
+            stridectl install {res.tool.id} {res.dryRun ? "(dry-run)" : ""}
+          </Text>
+          <Text>Ecosystem: {res.tool.ecosystem} ({res.tool.pkg})</Text>
+          <Text>Sandbox: {res.sandboxDir}</Text>
+          <Text>Shim: {res.binPath}</Text>
+          <Text>Command: {res.command.join(" ")}</Text>
+        </Box>
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Install failed: ${msg}`);
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command("run", { isDefault: true })
+  .description("Launch interactive TUI (attaches to --url by default; never auto-spawns)")
+  .option("--url <url>", "Attach to an existing headless OpenCode server URL")
+  .option("--spawn", "Explicitly opt in to spawning an isolated opencode serve instance")
+  .option("-p, --profile <name>", "Isolated profile name under ~/.stridectl/profiles", "default")
+  .option("-y, --yes", "Skip interactive confirmation prompt when --spawn is passed")
+  .option("--dry-run", "Print isolated spawn plan without starting any process")
+  .action(
+    (opts: {
+      url?: string;
+      spawn?: boolean;
+      profile?: string;
+      yes?: boolean;
+      dryRun?: boolean;
+    }) => {
+      render(
+        <LauncherView
+          attachUrl={opts.url}
+          spawnRequested={opts.spawn}
+          profile={opts.profile}
+          autoConfirm={opts.yes}
+          dryRun={opts.dryRun}
+        />
+      );
+    }
+  );
+
+program.parse();

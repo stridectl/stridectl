@@ -1,0 +1,9 @@
+name: my-team-project
+model: anthropic/claude-sonnet-4-5
+rules:
+  - Never commit secrets or API keys.
+  - Run npm run typecheck before finishing TypeScript edits.
+mcp:
+  filesystem:
+    type: local
+    command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
