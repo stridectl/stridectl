@@ -150,3 +150,70 @@ test("SessionView telemetry accumulator & status bar formatter (Task #327)", asy
     cwd: process.cwd(),
   });
 });
+
+test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, and doctor --json (STRIDE-C-002)", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage1-"));
+  const secretSentinel = "sk-super-secret-never-expose-9999";
+  const env = {
+    ...process.env,
+    HOME: tempHome,
+    OPENAI_API_KEY: secretSentinel,
+  };
+
+  try {
+    // 1. Create a fake sandbox binary for codex that prints a version string
+    const binDir = join(tempHome, ".stridectl", "bin");
+    await mkdir(binDir, { recursive: true });
+    const fakeCodex = join(binDir, "codex");
+    await writeFile(fakeCodex, '#!/bin/sh\necho "codex-test 1.2.3"\n', "utf8");
+    await chmod(fakeCodex, 0o755);
+
+    // 2. Create a native goose config file (non-invasive existence check only)
+    const gooseDir = join(tempHome, ".config", "goose");
+    await mkdir(gooseDir, { recursive: true });
+    await writeFile(join(gooseDir, "config.yaml"), "GOOSE_PROVIDER: openai\n", "utf8");
+
+    // 3. Run unified `stridectl doctor --json` offline
+    const doc = await execFileAsync(process.execPath, [CLI, "doctor", "--json"], { env });
+    assert.ok(!doc.stdout.includes(secretSentinel), "doctor output must never expose secret values");
+
+    const parsed = JSON.parse(doc.stdout);
+    assert.ok(Array.isArray(parsed.backends));
+    assert.deepEqual(
+      parsed.backends.map((b) => b.id),
+      ["opencode", "codex", "goose"]
+    );
+
+    const codex = parsed.backends.find((b) => b.id === "codex");
+    assert.equal(codex.info.installed, true);
+    assert.equal(codex.info.source, "sandbox");
+    assert.equal(codex.info.version, "codex-test 1.2.3");
+    assert.equal(codex.auth.delegated, true);
+    assert.equal(codex.auth.state, "configured");
+    assert.equal(codex.auth.method, "native_env");
+    assert.ok(codex.auth.indicators.includes("OPENAI_API_KEY"));
+
+    const goose = parsed.backends.find((b) => b.id === "goose");
+    assert.equal(goose.auth.delegated, true);
+    assert.equal(goose.auth.state, "configured");
+    assert.equal(goose.auth.method, "native_config");
+    assert.ok(goose.auth.indicators.includes("~/.config/goose/config.yaml"));
+
+    // 4. Verify Stage 1 boundary enforcement on execution/streaming methods
+    const boundaryScript = `
+      import assert from "node:assert/strict";
+      import { createBackendAdapter } from "./src/adapters/backends.ts";
+      import { Stage1BoundaryError } from "./src/adapters/contract.ts";
+      const adapter = createBackendAdapter("opencode");
+      await assert.rejects(() => adapter.prepare({ name: "w", rootDir: "." }), Stage1BoundaryError);
+      await assert.rejects(() => adapter.execute({ prompt: "hi" }), Stage1BoundaryError);
+      assert.throws(() => adapter.stream({ executionId: "e1", backendId: "opencode" }), Stage1BoundaryError);
+      await assert.rejects(() => adapter.terminate({ executionId: "e1", backendId: "opencode" }), Stage1BoundaryError);
+    `;
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", boundaryScript], {
+      cwd: process.cwd(),
+    });
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});

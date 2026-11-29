@@ -4,6 +4,8 @@ import { Box, Text, render } from "ink";
 import { ConfirmInput, PasswordInput } from "@inkjs/ui";
 import { createOpencodeClient } from "@opencode-ai/sdk";
 import { compileAllProfiles } from "./adapters/opencode.js";
+import { runBackendDoctor } from "./adapters/backends.js";
+import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
 import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
 import {
@@ -31,7 +33,13 @@ import {
 import { syncOrgProfile } from "./team/sync.js";
 import { SessionView } from "./tui/SessionView.js";
 
-function DoctorView({ report }: { report: DiscoveryReport }) {
+function DoctorView({
+  report,
+  backends,
+}: {
+  report: DiscoveryReport;
+  backends: BackendDoctorEntry[];
+}) {
   return (
     <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
       <Text bold color="cyan">stridectl doctor (offline)</Text>
@@ -43,9 +51,16 @@ function DoctorView({ report }: { report: DiscoveryReport }) {
         ))}
       </Box>
       <Box marginTop={1} flexDirection="column">
-        <Text bold>AI CLIs:</Text>
-        {Object.entries(report.tools).map(([name, loc]) => (
-          <Text key={name}>  • {name}: {loc ?? "not installed"}</Text>
+        <Text bold>AI CLIs (Co-CLI Backends — delegated native auth):</Text>
+        {backends.map((b) => (
+          <Text key={b.id}>
+            {"  • "}
+            {b.id}: {b.info.installed ? `${b.info.binaryPath} (${b.info.version ?? "version unknown"}, ${b.info.source})` : "not installed"}
+            {" | auth: "}
+            {b.auth.state} ({b.auth.method}, delegated)
+            {" | headless: "}
+            {b.info.headlessCapabilities.join(",")}
+          </Text>
         ))}
       </Box>
     </Box>
@@ -181,15 +196,18 @@ const program = new Command()
 
 program
   .command("doctor")
-  .description("Run offline OS, runtime manager, and AI CLI discovery")
+  .description("Run offline OS, runtime manager, and Co-CLI backend adapter discovery")
   .option("--json", "Output raw JSON")
   .action(async (opts: { json?: boolean }) => {
-    const report = await discoverEnvironment();
+    const [report, backends] = await Promise.all([
+      discoverEnvironment(),
+      runBackendDoctor(),
+    ]);
     if (opts.json) {
-      console.log(JSON.stringify(report, null, 2));
+      console.log(JSON.stringify({ ...report, backends }, null, 2));
       return;
     }
-    render(<DoctorView report={report} />);
+    render(<DoctorView report={report} backends={backends} />);
   });
 
 program
