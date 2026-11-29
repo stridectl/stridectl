@@ -9,6 +9,16 @@ export interface ChatMessage {
   text: string;
 }
 
+export interface PendingPermission {
+  id: string;
+  type: string;
+  title: string;
+  pattern?: string | string[];
+  sessionID: string;
+}
+
+export type PermissionDecision = "once" | "always" | "reject";
+
 export function SessionView({
   baseUrl,
   password,
@@ -25,6 +35,10 @@ export function SessionView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inputKey, setInputKey] = useState(0);
+  const [pendingPermissions, setPendingPermissions] = useState<PendingPermission[]>([]);
+  const [submittingPermission, setSubmittingPermission] = useState(false);
+
+  const activePermission = pendingPermissions[0] ?? null;
 
   const clientRef = useRef(
     createOpencodeClient({
@@ -39,9 +53,49 @@ export function SessionView({
     })
   );
 
+  const respondToPermission = async (
+    perm: PendingPermission,
+    response: PermissionDecision
+  ) => {
+    if (!sessionId || submittingPermission) return;
+    setSubmittingPermission(true);
+    setError(null);
+    try {
+      await clientRef.current.postSessionIdPermissionsPermissionId({
+        path: { id: sessionId, permissionID: perm.id },
+        body: { response },
+      });
+      setPendingPermissions((prev) => prev.filter((p) => p.id !== perm.id));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-perm`,
+          role: "system",
+          text: `Permission "${perm.title}" (${perm.type}): ${response}`,
+        },
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmittingPermission(false);
+    }
+  };
+
   useInput((input, key) => {
     if (key.ctrl && input === "c") {
       exit();
+      return;
+    }
+
+    if (activePermission && !submittingPermission) {
+      const lower = input.toLowerCase();
+      if (lower === "y" || input === "1") {
+        void respondToPermission(activePermission, "once");
+      } else if (lower === "a" || input === "2") {
+        void respondToPermission(activePermission, "always");
+      } else if (lower === "n" || input === "3" || key.escape) {
+        void respondToPermission(activePermission, "reject");
+      }
     }
   });
 
@@ -62,7 +116,7 @@ export function SessionView({
         if (cancelled) return;
         setSessionId(sid);
 
-        // Subscribe to SSE event stream for live assistant deltas
+        // Subscribe to SSE event stream for live assistant deltas and permission prompts
         const events = await client.event.subscribe({
           signal: abortController.signal,
         });
@@ -72,7 +126,12 @@ export function SessionView({
           const ev = event as {
             type?: string;
             properties?: {
+              id?: string;
+              type?: string;
+              title?: string;
+              pattern?: string | string[];
               sessionID?: string;
+              permissionID?: string;
               part?: { type?: string; text?: string; sessionID?: string };
               delta?: string;
             };
@@ -82,6 +141,27 @@ export function SessionView({
             const part = ev.properties?.part;
             if (part?.sessionID === sid && part.type === "text" && typeof part.text === "string") {
               setStreamingText(part.text);
+            }
+          } else if (ev.type === "permission.updated") {
+            const props = ev.properties;
+            if (props?.sessionID === sid && props.id && props.title) {
+              const perm: PendingPermission = {
+                id: props.id,
+                type: props.type ?? "tool",
+                title: props.title,
+                pattern: props.pattern,
+                sessionID: props.sessionID,
+              };
+              setPendingPermissions((prev) =>
+                prev.some((p) => p.id === perm.id) ? prev : [...prev, perm]
+              );
+            }
+          } else if (ev.type === "permission.replied") {
+            const props = ev.properties;
+            if (props?.sessionID === sid && props.permissionID) {
+              setPendingPermissions((prev) =>
+                prev.filter((p) => p.id !== props.permissionID)
+              );
             }
           } else if (ev.type === "session.idle" && ev.properties?.sessionID === sid) {
             setStreamingText((current) => {
@@ -113,7 +193,7 @@ export function SessionView({
 
   const handlePromptSubmit = async (rawPrompt: string) => {
     const prompt = rawPrompt.trim();
-    if (!prompt || !sessionId || busy) return;
+    if (!prompt || !sessionId || busy || activePermission) return;
 
     if (prompt === "/exit" || prompt === "/quit") {
       exit();
@@ -151,8 +231,13 @@ export function SessionView({
       <Box flexDirection="column" marginTop={1} marginBottom={1}>
         {messages.slice(-10).map((msg) => (
           <Box key={msg.id} flexDirection="column" marginBottom={1}>
-            <Text bold color={msg.role === "user" ? "green" : "blue"}>
-              {msg.role === "user" ? "You:" : "Assistant:"}
+            <Text
+              bold
+              color={
+                msg.role === "user" ? "green" : msg.role === "system" ? "yellow" : "blue"
+              }
+            >
+              {msg.role === "user" ? "You:" : msg.role === "system" ? "System:" : "Assistant:"}
             </Text>
             <Text>{msg.text}</Text>
           </Box>
@@ -168,7 +253,25 @@ export function SessionView({
         {error && <Text color="red">Error: {error}</Text>}
       </Box>
 
-      {!sessionId && !error ? (
+      {activePermission ? (
+        <Box flexDirection="column" paddingX={1} borderStyle="single" borderColor="yellow">
+          <Text bold color="yellow">
+            Tool Approval Required ({activePermission.type})
+          </Text>
+          <Text>{activePermission.title}</Text>
+          {activePermission.pattern && (
+            <Text dimColor>
+              Pattern:{" "}
+              {Array.isArray(activePermission.pattern)
+                ? activePermission.pattern.join(", ")
+                : activePermission.pattern}
+            </Text>
+          )}
+          <Text color="yellow">
+            [y/1] Allow once   [a/2] Always allow   [n/3/Esc] Deny
+          </Text>
+        </Box>
+      ) : !sessionId && !error ? (
         <Spinner label="Connecting to OpenCode session..." />
       ) : busy ? (
         <Spinner label="Agent thinking..." />
