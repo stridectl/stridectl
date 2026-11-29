@@ -19,6 +19,75 @@ export interface PendingPermission {
 
 export type PermissionDecision = "once" | "always" | "reject";
 
+export interface TurnUsage {
+  messageId: string;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+}
+
+export interface SessionTelemetry {
+  turns: Record<string, TurnUsage>;
+  lastMessageId: string | null;
+}
+
+export function createEmptyTelemetry(): SessionTelemetry {
+  return { turns: {}, lastMessageId: null };
+}
+
+export function recordTurnTelemetry(
+  state: SessionTelemetry,
+  usage: TurnUsage
+): SessionTelemetry {
+  return {
+    turns: {
+      ...state.turns,
+      [usage.messageId]: usage,
+    },
+    lastMessageId: usage.messageId,
+  };
+}
+
+export function summarizeSessionTelemetry(state: SessionTelemetry): {
+  turnCount: number;
+  lastTurn: TurnUsage | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+} {
+  const entries = Object.values(state.turns);
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCostUsd = 0;
+  for (const t of entries) {
+    totalInputTokens += t.inputTokens;
+    totalOutputTokens += t.outputTokens;
+    totalCostUsd += t.costUsd;
+  }
+  const lastTurn = state.lastMessageId ? state.turns[state.lastMessageId] ?? null : null;
+  return {
+    turnCount: entries.length,
+    lastTurn,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCostUsd,
+  };
+}
+
+export function formatTelemetryStatus(state: SessionTelemetry): string {
+  const s = summarizeSessionTelemetry(state);
+  if (s.turnCount === 0 || !s.lastTurn) {
+    return "tokens: 0in/0out | cost: $0.0000";
+  }
+  return (
+    `turn: ${s.lastTurn.inputTokens}in/${s.lastTurn.outputTokens}out ($${s.lastTurn.costUsd.toFixed(4)})` +
+    ` | session (${s.turnCount}): ${s.totalInputTokens}in/${s.totalOutputTokens}out ($${s.totalCostUsd.toFixed(4)})`
+  );
+}
+
 export function SessionView({
   baseUrl,
   password,
@@ -37,6 +106,7 @@ export function SessionView({
   const [inputKey, setInputKey] = useState(0);
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermission[]>([]);
   const [submittingPermission, setSubmittingPermission] = useState(false);
+  const [telemetry, setTelemetry] = useState<SessionTelemetry>(createEmptyTelemetry);
 
   const activePermission = pendingPermissions[0] ?? null;
 
@@ -133,6 +203,18 @@ export function SessionView({
               sessionID?: string;
               permissionID?: string;
               part?: { type?: string; text?: string; sessionID?: string };
+              info?: {
+                id?: string;
+                sessionID?: string;
+                role?: string;
+                cost?: number;
+                tokens?: {
+                  input?: number;
+                  output?: number;
+                  reasoning?: number;
+                  cache?: { read?: number; write?: number };
+                };
+              };
               delta?: string;
             };
           };
@@ -141,6 +223,21 @@ export function SessionView({
             const part = ev.properties?.part;
             if (part?.sessionID === sid && part.type === "text" && typeof part.text === "string") {
               setStreamingText(part.text);
+            }
+          } else if (ev.type === "message.updated") {
+            const info = ev.properties?.info;
+            if (info?.sessionID === sid && info.role === "assistant" && info.id && info.tokens) {
+              setTelemetry((prev) =>
+                recordTurnTelemetry(prev, {
+                  messageId: info.id!,
+                  inputTokens: info.tokens?.input ?? 0,
+                  outputTokens: info.tokens?.output ?? 0,
+                  reasoningTokens: info.tokens?.reasoning ?? 0,
+                  cacheReadTokens: info.tokens?.cache?.read ?? 0,
+                  cacheWriteTokens: info.tokens?.cache?.write ?? 0,
+                  costUsd: typeof info.cost === "number" ? info.cost : 0,
+                })
+              );
             }
           } else if (ev.type === "permission.updated") {
             const props = ev.properties;
@@ -226,6 +323,9 @@ export function SessionView({
       <Box justifyContent="space-between">
         <Text bold color="cyan">@stridectl/cli — Interactive Session</Text>
         <Text dimColor>profile: {profile} | {baseUrl}</Text>
+      </Box>
+      <Box>
+        <Text dimColor>{formatTelemetryStatus(telemetry)}</Text>
       </Box>
 
       <Box flexDirection="column" marginTop={1} marginBottom={1}>

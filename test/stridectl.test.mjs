@@ -90,3 +90,63 @@ test("offline doctor, sync, keys, install --dry-run, and spawn --dry-run", async
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("SessionView telemetry accumulator & status bar formatter (Task #327)", async () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import {
+      createEmptyTelemetry,
+      recordTurnTelemetry,
+      summarizeSessionTelemetry,
+      formatTelemetryStatus,
+    } from "./src/tui/SessionView.tsx";
+
+    let state = createEmptyTelemetry();
+    assert.equal(formatTelemetryStatus(state), "tokens: 0in/0out | cost: $0.0000");
+
+    // Turn 1 initial + updated event for same messageId (must replace, not double-count)
+    state = recordTurnTelemetry(state, {
+      messageId: "msg-1",
+      inputTokens: 100,
+      outputTokens: 20,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0.001,
+    });
+    state = recordTurnTelemetry(state, {
+      messageId: "msg-1",
+      inputTokens: 120,
+      outputTokens: 45,
+      reasoningTokens: 10,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 0,
+      costUsd: 0.0015,
+    });
+
+    // Turn 2
+    state = recordTurnTelemetry(state, {
+      messageId: "msg-2",
+      inputTokens: 200,
+      outputTokens: 80,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0.0025,
+    });
+
+    const summary = summarizeSessionTelemetry(state);
+    assert.equal(summary.turnCount, 2);
+    assert.equal(summary.totalInputTokens, 320);
+    assert.equal(summary.totalOutputTokens, 125);
+    assert.equal(summary.totalCostUsd.toFixed(4), "0.0040");
+    assert.equal(
+      formatTelemetryStatus(state),
+      "turn: 200in/80out ($0.0025) | session (2): 320in/125out ($0.0040)"
+    );
+  `;
+
+  await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    cwd: process.cwd(),
+  });
+});
