@@ -556,3 +556,70 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 permissions, and secret-leakage audit", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage6-"));
+  const secretSentinel = "sk-stage6-sentinel-must-never-leak-7777";
+  const env = {
+    ...process.env,
+    HOME: tempHome,
+    OPENAI_API_KEY: secretSentinel,
+  };
+
+  try {
+    const binDir = join(tempHome, ".stridectl", "bin");
+    await mkdir(binDir, { recursive: true });
+
+    // Fake backend that fails abruptly with exit code 137 (SIGKILL-style)
+    const fakeCrashCodex = join(binDir, "codex");
+    await writeFile(
+      fakeCrashCodex,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex 2.0.0"; exit 0; fi\necho "fatal crash" >&2\nexit 137\n',
+      "utf8"
+    );
+    await chmod(fakeCrashCodex, 0o755);
+
+    const stage6Script = `
+      import assert from "node:assert/strict";
+      import { stat } from "node:fs/promises";
+      import { join } from "node:path";
+      import { createBackendAdapter } from "./src/adapters/backends.ts";
+      import { ExecutionSupervisor } from "./src/runtime/supervisor.ts";
+      import { getSessionsDir } from "./src/runtime/sessions.ts";
+
+      const homeDir = process.env.HOME;
+      const supervisor = new ExecutionSupervisor({ maxConcurrent: 2, homeDir });
+      const codex = createBackendAdapter("codex", { homeDir, env: process.env });
+
+      // 1. Abrupt failure injection records status=failed and non-zero exit
+      const res = await supervisor.run(codex, { prompt: "crash test", workspace: { name: "rel-ws", rootDir: homeDir } });
+      assert.equal(res.session.status, "failed");
+      assert.equal(supervisor.getHealth().totalFailed, 1);
+
+      // 2. Verify 0600 file permissions on persisted session file
+      const sessFile = join(getSessionsDir(homeDir), res.session.sessionId + ".json");
+      const st = await stat(sessFile);
+      assert.equal(st.mode & 0o777, 0o600);
+      console.log(res.session.sessionId);
+    `;
+
+    const s6 = await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage6Script], {
+      cwd: process.cwd(),
+      env,
+    });
+    const crashedSessionId = s6.stdout.trim();
+
+    // 3. Secret-leakage audit across all read-only CLI surfaces
+    for (const args of [
+      [CLI, "doctor", "--json"],
+      [CLI, "session", "list", "--json"],
+      [CLI, "session", "inspect", crashedSessionId, "--json"],
+      [CLI, "telemetry", "--json"],
+    ]) {
+      const out = await execFileAsync(process.execPath, args, { env });
+      assert.ok(!out.stdout.includes(secretSentinel), `secret leaked in ${args.join(" ")}`);
+    }
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
