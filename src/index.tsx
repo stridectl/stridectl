@@ -539,4 +539,42 @@ sessionCmd
     );
   });
 
+program
+  .command("telemetry")
+  .description("Aggregate token usage, cost, and session health across Co-CLI sessions")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const records = await listSessionRecords();
+    const byStatus: Record<string, number> = {};
+    const byBackend: Record<string, number> = {};
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCostUsd = 0;
+
+    for (const r of records) {
+      byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
+      byBackend[r.backendId] = (byBackend[r.backendId] ?? 0) + 1;
+      totalInputTokens += r.telemetry.inputTokens;
+      totalOutputTokens += r.telemetry.outputTokens;
+      totalCostUsd += r.telemetry.costUsd;
+    }
+
+    const summary = {
+      sessionCount: records.length,
+      byStatus,
+      byBackend,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCostUsd: Number(totalCostUsd.toFixed(6)),
+    };
+
+    if (opts.json) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    console.log(
+      `Sessions: ${summary.sessionCount} | Tokens: ${summary.totalInputTokens}in/${summary.totalOutputTokens}out | Cost: $${summary.totalCostUsd.toFixed(4)}`
+    );
+  });
+
 program.parse();

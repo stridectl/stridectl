@@ -369,3 +369,87 @@ test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage4-"));
+  const env = { ...process.env, HOME: tempHome };
+
+  try {
+    const binDir = join(tempHome, ".stridectl", "bin");
+    await mkdir(binDir, { recursive: true });
+
+    // Fake codex binary emitting malformed JSONL + valid telemetry
+    const fakeCodex = join(binDir, "codex");
+    await writeFile(
+      fakeCodex,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "codex-test 1.2.3"; exit 0; fi',
+        'echo "{malformed-json-line"',
+        'echo \'{"type":"telemetry","inputTokens":250,"outputTokens":75,"costUsd":0.003}\'',
+        "exit 0",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await chmod(fakeCodex, 0o755);
+
+    // Fake slow goose binary to test concurrency limit + shutdownAll()
+    const fakeGoose = join(binDir, "goose");
+    await writeFile(
+      fakeGoose,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "goose-test 0.9.0"; exit 0; fi\nsleep 10\n',
+      "utf8"
+    );
+    await chmod(fakeGoose, 0o755);
+
+    const stage4Script = `
+      import assert from "node:assert/strict";
+      import { createBackendAdapter } from "./src/adapters/backends.ts";
+      import { ExecutionSupervisor, evaluatePermissionPolicy } from "./src/runtime/supervisor.ts";
+
+      const homeDir = process.env.HOME;
+
+      // 1. Permission policy evaluation
+      assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "once", decidedAt: "t1" }] }, "bash"), "prompt");
+      assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "always", decidedAt: "t1" }] }, "bash"), "allow");
+      assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "always", decidedAt: "t1" }, { tool: "bash", decision: "reject", decidedAt: "t2" }] }, "bash"), "deny");
+
+      // 2. Supervised run handles malformed JSONL gracefully and aggregates telemetry
+      const supervisor = new ExecutionSupervisor({ maxConcurrent: 1, homeDir });
+      const codex = createBackendAdapter("codex", { homeDir, env: process.env });
+      const res = await supervisor.run(codex, { prompt: "hi", workspace: { name: "prod-ws", rootDir: homeDir } });
+      assert.equal(res.session.status, "completed");
+      assert.equal(res.session.telemetry.inputTokens, 250);
+      assert.equal(res.session.telemetry.outputTokens, 75);
+      assert.equal(res.events[0].type, "text");
+
+      // 3. Concurrency limit enforcement + graceful shutdownAll()
+      const goose = createBackendAdapter("goose", { homeDir, env: process.env });
+      const runningPromise = supervisor.run(goose, { prompt: "slow" });
+      // Wait briefly for execution to register as active
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(supervisor.activeCount, 1);
+      await assert.rejects(() => supervisor.run(codex, { prompt: "blocked" }), /concurrency_limit_exceeded:1\\/1/);
+      await supervisor.shutdownAll();
+      await runningPromise;
+      assert.equal(supervisor.activeCount, 0);
+    `;
+
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage4Script], {
+      cwd: process.cwd(),
+      env,
+    });
+
+    // 4. Unified `stridectl telemetry --json` CLI aggregation
+    const telOut = await execFileAsync(process.execPath, [CLI, "telemetry", "--json"], { env });
+    const tel = JSON.parse(telOut.stdout);
+    assert.equal(tel.sessionCount, 2);
+    assert.equal(tel.totalInputTokens, 250);
+    assert.equal(tel.totalOutputTokens, 75);
+    assert.equal(tel.totalCostUsd, 0.003);
+    assert.equal(tel.byBackend.codex, 1);
+    assert.equal(tel.byBackend.goose, 1);
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
