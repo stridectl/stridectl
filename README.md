@@ -60,3 +60,7 @@ npm test
    ```bash
    npm publish --access public
    ```
+
+## Documentation
+
+The [StrideCtl Wiki](https://github.com/stridectl/stridectl/wiki) contains the project documentation, including architecture, installation, quick start, backend adapters, workspace configuration, sessions and execution, permissions and security, telemetry, development, and release information.
