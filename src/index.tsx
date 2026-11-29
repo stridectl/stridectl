@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Command } from "commander";
 import { Box, Text, render } from "ink";
-import { ConfirmInput } from "@inkjs/ui";
+import { ConfirmInput, PasswordInput } from "@inkjs/ui";
 import { createOpencodeClient } from "@opencode-ai/sdk";
 import { compileAllProfiles } from "./adapters/opencode.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
@@ -20,6 +20,14 @@ import {
   requestDeviceCode,
   saveAuthSession,
 } from "./team/auth.js";
+import {
+  VALID_PROVIDERS,
+  listProviderKeys,
+  removeProviderKey,
+  resolveProviderEnv,
+  setProviderKey,
+  type ProviderId,
+} from "./team/keys.js";
 import { syncOrgProfile } from "./team/sync.js";
 
 function DoctorView({ report }: { report: DiscoveryReport }) {
@@ -66,19 +74,30 @@ function LauncherView({
 
   const executeSpawn = (resolvedPlan: EngineSpawnPlan) => {
     const envSummary = Object.entries(resolvedPlan.env)
-      .filter(([k]) => k !== "PATH" && k !== "OPENCODE_SERVER_PASSWORD")
+      .filter(
+        ([k]) =>
+          k !== "PATH" &&
+          k !== "OPENCODE_SERVER_PASSWORD" &&
+          !k.endsWith("_API_KEY")
+      )
       .map(([k, v]) => `${k}=${v}`)
       .join(" ");
+    const injectedKeyNames = Object.keys(resolvedPlan.env).filter((k) =>
+      k.endsWith("_API_KEY")
+    );
+    const keySuffix = injectedKeyNames.length
+      ? ` [keys: ${injectedKeyNames.join(", ")}]`
+      : "";
 
     if (dryRun) {
       setStatus(
-        `[dry-run] Would spawn [${resolvedPlan.engine}] ${resolvedPlan.binary} ${resolvedPlan.args.join(" ")} (${envSummary})`
+        `[dry-run] Would spawn [${resolvedPlan.engine}] ${resolvedPlan.binary} ${resolvedPlan.args.join(" ")} (${envSummary})${keySuffix}`
       );
       return;
     }
     const child = launchEngineProcess(resolvedPlan);
     setStatus(
-      `Spawned isolated ${resolvedPlan.engine} (PID ${child.pid}) using profile "${profile ?? "default"}"`
+      `Spawned isolated ${resolvedPlan.engine} (PID ${child.pid}) using profile "${profile ?? "default"}"${keySuffix}`
     );
   };
 
@@ -94,7 +113,8 @@ function LauncherView({
 
     // Hard rule: never auto-spawn unless --spawn is explicitly passed
     if (spawnRequested) {
-      prepareEngineSpawn({ engine, profile })
+      resolveProviderEnv()
+        .then((extraEnv) => prepareEngineSpawn({ engine, profile, extraEnv }))
         .then((p) => {
           setPlan(p);
           if (autoConfirm || dryRun) {
@@ -344,5 +364,94 @@ program
       );
     }
   );
+
+function KeyPromptView({ provider }: { provider: ProviderId }) {
+  const [done, setDone] = useState<string | null>(null);
+
+  return (
+    <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
+      <Text bold color="cyan">Set BYOK API key for {provider}</Text>
+      {done ? (
+        <Text color="green">{done}</Text>
+      ) : (
+        <Box marginTop={1}>
+          <Text>Enter API key: </Text>
+          <PasswordInput
+            placeholder="sk-..."
+            onSubmit={(val) => {
+              setProviderKey(provider, val)
+                .then(() => setDone(`Saved ${provider} key to ~/.stridectl/keys.json (0600).`))
+                .catch((err: Error) => setDone(`Error: ${err.message}`));
+            }}
+          />
+        </Box>
+      )}
+    </Box>
+  );
+}
+
+const keysCmd = program
+  .command("keys")
+  .description("Manage local BYOK provider API keys (~/.stridectl/keys.json, 0600)");
+
+keysCmd
+  .command("set <provider>")
+  .description(`Store a BYOK API key (${VALID_PROVIDERS.join(", ")})`)
+  .option("--key <apiKey>", "Provide key non-interactively (prefer interactive prompt when possible)")
+  .action(async (provider: string, opts: { key?: string }) => {
+    if (!VALID_PROVIDERS.includes(provider as ProviderId)) {
+      console.error(`Invalid provider "${provider}". Available: ${VALID_PROVIDERS.join(", ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    const p = provider as ProviderId;
+    if (opts.key) {
+      try {
+        await setProviderKey(p, opts.key);
+        console.log(`Saved ${p} key to ~/.stridectl/keys.json (0600).`);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+      return;
+    }
+    render(<KeyPromptView provider={p} />);
+  });
+
+keysCmd
+  .command("list")
+  .description("List configured BYOK providers (masked)")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const items = await listProviderKeys();
+    if (opts.json) {
+      console.log(JSON.stringify(items, null, 2));
+      return;
+    }
+    render(
+      <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
+        <Text bold color="cyan">BYOK Provider Keys</Text>
+        {items.map((item) => (
+          <Text key={item.provider}>
+            {"  "}• {item.provider} ({item.envVar}):{" "}
+            {item.configured ? `${item.masked} [${item.source}]` : "not set"}
+          </Text>
+        ))}
+      </Box>
+    );
+  });
+
+keysCmd
+  .command("rm <provider>")
+  .description("Remove a stored BYOK provider key")
+  .action(async (provider: string) => {
+    if (!VALID_PROVIDERS.includes(provider as ProviderId)) {
+      console.error(`Invalid provider "${provider}". Available: ${VALID_PROVIDERS.join(", ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    const removed = await removeProviderKey(provider as ProviderId);
+    console.log(removed ? `Removed ${provider} key.` : `No stored key found for ${provider}.`);
+  });
 
 program.parse();
