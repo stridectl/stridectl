@@ -7,7 +7,11 @@ import { compileAllProfiles } from "./adapters/opencode.js";
 import { runBackendDoctor } from "./adapters/backends.js";
 import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
-import { getSessionRecord, listSessionRecords } from "./runtime/sessions.js";
+import {
+  getSessionRecord,
+  listSessionRecords,
+  recoverOrphanedSessions,
+} from "./runtime/sessions.js";
 import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
 import {
   launchEngineProcess,
@@ -516,6 +520,23 @@ sessionCmd
       return;
     }
     console.log(JSON.stringify(record, null, 2));
+  });
+
+sessionCmd
+  .command("recover")
+  .description("Mark orphaned running sessions (dead PID) as interrupted")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const recovered = await recoverOrphanedSessions();
+    if (opts.json) {
+      console.log(JSON.stringify({ recoveredCount: recovered.length, recovered }, null, 2));
+      return;
+    }
+    console.log(
+      recovered.length === 0
+        ? "No orphaned sessions found."
+        : `Recovered ${recovered.length} orphaned session(s): ${recovered.map((r) => r.sessionId).join(", ")}`
+    );
   });
 
 program.parse();

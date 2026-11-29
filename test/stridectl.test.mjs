@@ -277,3 +277,95 @@ test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, a
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-"));
+  const env = { ...process.env, HOME: tempHome };
+
+  try {
+    const binDir = join(tempHome, ".stridectl", "bin");
+    await mkdir(binDir, { recursive: true });
+
+    // Fake opencode binary that emits a 401 unauthorized stderr error
+    const fakeOpencode = join(binDir, "opencode");
+    await writeFile(
+      fakeOpencode,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "opencode-test 1.0.0"; exit 0; fi\necho "HTTP 401 Unauthorized: login required" >&2\nexit 1\n',
+      "utf8"
+    );
+    await chmod(fakeOpencode, 0o755);
+
+    // Fake goose binary that hangs so bounded timeoutMs triggers
+    const fakeGoose = join(binDir, "goose");
+    await writeFile(
+      fakeGoose,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "goose-test 0.9.0"; exit 0; fi\nsleep 10\n',
+      "utf8"
+    );
+    await chmod(fakeGoose, 0o755);
+
+    const stage3Script = `
+      import assert from "node:assert/strict";
+      import { createBackendAdapter } from "./src/adapters/backends.ts";
+      import { classifyBackendError } from "./src/adapters/errors.ts";
+      import { saveSessionRecord, recordPermissionDecision } from "./src/runtime/sessions.ts";
+
+      const homeDir = process.env.HOME;
+
+      // 1. Normalized error classification
+      const rateErr = classifyBackendError("codex", "HTTP 429 Too Many Requests", 1);
+      assert.equal(rateErr.code, "rate_limited");
+      assert.equal(rateErr.retryable, true);
+
+      // 2. Auth error emitted as normalized error event with delegatedAuthHint
+      const oc = createBackendAdapter("opencode", { homeDir, env: process.env });
+      const ocExec = await oc.execute({ prompt: "test auth" });
+      const ocEvents = [];
+      for await (const ev of oc.stream(ocExec)) ocEvents.push(ev);
+      const authEv = ocEvents.find((e) => e.type === "error");
+      assert.ok(authEv);
+      assert.equal(authEv.payload.code, "auth_required");
+      assert.equal(authEv.payload.delegatedAuthHint, true);
+
+      // 3. Bounded timeoutMs cancels hanging backend and emits normalized timeout event
+      const goose = createBackendAdapter("goose", { homeDir, env: process.env });
+      const gExec = await goose.execute({ prompt: "hang", timeoutMs: 150 });
+      const gEvents = [];
+      for await (const ev of goose.stream(gExec)) gEvents.push(ev);
+      const timeoutEv = gEvents.find((e) => e.type === "error" && e.payload.code === "timeout");
+      assert.ok(timeoutEv);
+      assert.equal(timeoutEv.payload.retryable, true);
+
+      // 4. Unified permission ledger & orphan session setup (dead PID 999999)
+      await saveSessionRecord({
+        sessionId: "orphan-sess-1",
+        backendId: "opencode",
+        workspace: "ws-stage3",
+        status: "running",
+        pid: 999999,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        eventCount: 1,
+        telemetry: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      }, homeDir);
+      const withPerm = await recordPermissionDecision("orphan-sess-1", { tool: "bash", decision: "once" }, homeDir);
+      assert.equal(withPerm.permissions.length, 1);
+      assert.equal(withPerm.permissions[0].tool, "bash");
+    `;
+
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage3Script], {
+      cwd: process.cwd(),
+      env,
+    });
+
+    // 5. CLI `stridectl session recover --json` marks orphan-sess-1 as interrupted
+    const recOut = await execFileAsync(process.execPath, [CLI, "session", "recover", "--json"], { env });
+    const recJson = JSON.parse(recOut.stdout);
+    assert.equal(recJson.recoveredCount, 1);
+    assert.equal(recJson.recovered[0].sessionId, "orphan-sess-1");
+    assert.equal(recJson.recovered[0].status, "interrupted");
+    assert.equal(recJson.recovered[0].permissions[0].decision, "once");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});

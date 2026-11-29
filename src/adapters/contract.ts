@@ -53,6 +53,8 @@ export interface AIRequest {
   extraArgs?: string[];
   /** Optional working directory override. */
   cwd?: string;
+  /** Optional execution timeout in milliseconds (bounded cancellation). */
+  timeoutMs?: number;
 }
 
 export interface AIExecution {

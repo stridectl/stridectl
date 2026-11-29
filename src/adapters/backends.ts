@@ -27,6 +27,7 @@ import {
   type HeadlessCapability,
   type WorkspaceRef,
 } from "./contract.js";
+import { classifyBackendError } from "./errors.js";
 
 const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 1500;
@@ -222,6 +223,7 @@ export function createBackendAdapter(
   const getHome = () => options.homeDir ?? homedir();
   const getEnv = () => options.env ?? process.env;
   const activeProcesses = new Map<string, ChildProcess>();
+  const timedOutExecutions = new Set<string>();
 
   async function discoverImpl(): Promise<BackendInfo> {
     const home = getHome();
@@ -323,7 +325,19 @@ export function createBackendAdapter(
         stdio: ["ignore", "pipe", "pipe"],
       });
       activeProcesses.set(executionId, child);
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      if (typeof request.timeoutMs === "number" && request.timeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          timedOutExecutions.add(executionId);
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            /* already exited */
+          }
+        }, request.timeoutMs);
+      }
       child.once("close", () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         activeProcesses.delete(executionId);
       });
 
@@ -369,9 +383,10 @@ export function createBackendAdapter(
       child.stderr?.on("data", (chunk: Buffer) => {
         const text = chunk.toString("utf8").trim();
         if (text) {
+          const normalized = classifyBackendError(id, text, null);
           push({
             type: "error",
-            payload: { backendId: id, message: text },
+            payload: { ...normalized },
             timestamp: new Date().toISOString(),
           });
         }
@@ -381,6 +396,19 @@ export function createBackendAdapter(
         if (stdoutBuf.trim()) {
           const ev = normalizeBackendLine(id, stdoutBuf);
           if (ev) push(ev);
+        }
+        if (timedOutExecutions.has(execution.executionId)) {
+          timedOutExecutions.delete(execution.executionId);
+          const normalized = classifyBackendError(
+            id,
+            `execution timed out (${execution.executionId})`,
+            code
+          );
+          push({
+            type: "error",
+            payload: { ...normalized },
+            timestamp: new Date().toISOString(),
+          });
         }
         push({
           type: "done",

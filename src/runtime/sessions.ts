@@ -1,8 +1,9 @@
 /**
- * Co-CLI Stage 2 — Unified local session lifecycle manager.
+ * Co-CLI Stage 2 & Stage 3 — Unified local session lifecycle manager.
  *
- * Stores normalized session metadata and aggregated telemetry under
- * `~/.stridectl/sessions/<sessionId>.json` (0700 dir, 0600 files).
+ * Stores normalized session metadata, aggregated telemetry, and unified
+ * permission decisions under `~/.stridectl/sessions/<sessionId>.json`
+ * (0700 dir, 0600 files). Supports orphan recovery for interrupted runs.
  * Never stores provider credentials or raw secrets.
  */
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -10,7 +11,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BackendId } from "../adapters/contract.js";
 
-export type SessionStatus = "running" | "completed" | "cancelled" | "failed";
+export type SessionStatus =
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "interrupted"
+  | "failed";
 
 export interface SessionTelemetrySummary {
   inputTokens: number;
@@ -18,15 +24,24 @@ export interface SessionTelemetrySummary {
   costUsd: number;
 }
 
+export interface PermissionDecisionRecord {
+  tool: string;
+  decision: "once" | "always" | "reject";
+  decidedAt: string;
+}
+
 export interface SessionRecord {
   sessionId: string;
   backendId: BackendId;
   workspace: string;
   status: SessionStatus;
+  pid?: number | null;
   startedAt: string;
   endedAt: string | null;
+  recoveryReason?: string;
   eventCount: number;
   telemetry: SessionTelemetrySummary;
+  permissions?: PermissionDecisionRecord[];
 }
 
 export function getSessionsDir(homeDir = homedir()): string {
@@ -86,4 +101,64 @@ export async function listSessionRecords(
     }
   }
   return records.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Scan sessions stuck in `running` whose PID is no longer alive and mark them
+ * `interrupted` so operators can inspect or re-run cleanly.
+ */
+export async function recoverOrphanedSessions(
+  homeDir = homedir(),
+  isPidAlive: (pid: number) => boolean = defaultIsPidAlive
+): Promise<SessionRecord[]> {
+  const records = await listSessionRecords(homeDir);
+  const recovered: SessionRecord[] = [];
+  const now = new Date().toISOString();
+
+  for (const rec of records) {
+    if (rec.status !== "running") continue;
+    const alive = typeof rec.pid === "number" && rec.pid > 0 && isPidAlive(rec.pid);
+    if (!alive) {
+      const updated: SessionRecord = {
+        ...rec,
+        status: "interrupted",
+        endedAt: now,
+        recoveryReason: "process_exited_unexpectedly",
+      };
+      await saveSessionRecord(updated, homeDir);
+      recovered.push(updated);
+    }
+  }
+  return recovered;
+}
+
+/** Append a unified permission decision to a stored session record. */
+export async function recordPermissionDecision(
+  sessionId: string,
+  decision: Omit<PermissionDecisionRecord, "decidedAt">,
+  homeDir = homedir()
+): Promise<SessionRecord> {
+  const rec = await getSessionRecord(sessionId, homeDir);
+  if (!rec) {
+    throw new Error(`session_not_found:${sessionId}`);
+  }
+  const entry: PermissionDecisionRecord = {
+    ...decision,
+    decidedAt: new Date().toISOString(),
+  };
+  const updated: SessionRecord = {
+    ...rec,
+    permissions: [...(rec.permissions ?? []), entry],
+  };
+  await saveSessionRecord(updated, homeDir);
+  return updated;
 }
