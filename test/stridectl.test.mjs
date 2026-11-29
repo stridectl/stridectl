@@ -199,20 +199,80 @@ test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, a
     assert.equal(goose.auth.method, "native_config");
     assert.ok(goose.auth.indicators.includes("~/.config/goose/config.yaml"));
 
-    // 4. Verify Stage 1 boundary enforcement on execution/streaming methods
-    const boundaryScript = `
+    // 4. Verify Stage 2 execution, streaming normalization, cancellation, and session CLI
+    const fakeStreamCodex = join(binDir, "codex");
+    await writeFile(
+      fakeStreamCodex,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "codex-test 1.2.3"; exit 0; fi',
+        'echo \'{"type":"text","text":"hello from codex"}\'',
+        'echo \'{"type":"tool_call","name":"read_file"}\'',
+        'echo \'{"type":"telemetry","inputTokens":100,"outputTokens":40,"costUsd":0.0012}\'',
+        "exit 0",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await chmod(fakeStreamCodex, 0o755);
+
+    const fakeSlowGoose = join(binDir, "goose");
+    await writeFile(
+      fakeSlowGoose,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "goose-test 0.9.0"; exit 0; fi\nsleep 10\n',
+      "utf8"
+    );
+    await chmod(fakeSlowGoose, 0o755);
+
+    const stage2Script = `
       import assert from "node:assert/strict";
       import { createBackendAdapter } from "./src/adapters/backends.ts";
-      import { Stage1BoundaryError } from "./src/adapters/contract.ts";
-      const adapter = createBackendAdapter("opencode");
-      await assert.rejects(() => adapter.prepare({ name: "w", rootDir: "." }), Stage1BoundaryError);
-      await assert.rejects(() => adapter.execute({ prompt: "hi" }), Stage1BoundaryError);
-      assert.throws(() => adapter.stream({ executionId: "e1", backendId: "opencode" }), Stage1BoundaryError);
-      await assert.rejects(() => adapter.terminate({ executionId: "e1", backendId: "opencode" }), Stage1BoundaryError);
+      import { saveSessionRecord } from "./src/runtime/sessions.ts";
+
+      const homeDir = process.env.HOME;
+      const codexAdapter = createBackendAdapter("codex", { homeDir, env: process.env });
+      const prep = await codexAdapter.prepare({ name: "demo-ws", rootDir: homeDir });
+      assert.equal(prep.id, "codex");
+      assert.ok(prep.configPaths[0].includes("demo-ws"));
+
+      const exec = await codexAdapter.execute({ prompt: "say hello" });
+      const events = [];
+      for await (const ev of codexAdapter.stream(exec)) {
+        events.push(ev);
+      }
+      assert.deepEqual(events.map((e) => e.type), ["text", "tool", "telemetry", "done"]);
+      assert.equal(events[0].payload.text, "hello from codex");
+
+      // Cancellation via terminate()
+      const gooseAdapter = createBackendAdapter("goose", { homeDir, env: process.env });
+      const slowExec = await gooseAdapter.execute({ prompt: "hang" });
+      await gooseAdapter.terminate(slowExec);
+
+      // Persist unified session record
+      await saveSessionRecord({
+        sessionId: exec.executionId,
+        backendId: "codex",
+        workspace: "demo-ws",
+        status: "completed",
+        startedAt: exec.startedAt,
+        endedAt: new Date().toISOString(),
+        eventCount: events.length,
+        telemetry: { inputTokens: 100, outputTokens: 40, costUsd: 0.0012 },
+      }, homeDir);
+      console.log(exec.executionId);
     `;
-    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", boundaryScript], {
+    const s2 = await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage2Script], {
       cwd: process.cwd(),
+      env,
     });
+    const sessionId = s2.stdout.trim();
+    const listOut = await execFileAsync(process.execPath, [CLI, "session", "list", "--json"], { env });
+    const sessions = JSON.parse(listOut.stdout);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].sessionId, sessionId);
+    assert.equal(sessions[0].telemetry.inputTokens, 100);
+
+    const inspectOut = await execFileAsync(process.execPath, [CLI, "session", "inspect", sessionId, "--json"], { env });
+    assert.equal(JSON.parse(inspectOut.stdout).backendId, "codex");
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }

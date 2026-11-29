@@ -1,20 +1,20 @@
 /**
- * Co-CLI Stage 1 — Non-invasive discovery & delegated auth-state adapters
+ * Co-CLI Stage 1 & Stage 2 — Unified AIBackendAdapter implementation
  * for OpenCode, Codex, and Goose.
  *
  * Governance invariants:
  * - Never initiate provider sign-in or interactive auth flows.
  * - Never read, extract, or expose provider credential values.
- * - Never auto-spawn backend daemons.
- * - Offline-safe: only local filesystem checks and bounded `--version` probes.
+ * - Never auto-spawn backend daemons (execution only on explicit `execute()`).
+ * - Offline-safe discovery & bounded probes; structured JSONL event normalization.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  Stage1BoundaryError,
   type AIBackendAdapter,
   type AIEvent,
   type AIExecution,
@@ -37,6 +37,8 @@ interface BackendSpec {
   headlessCapabilities: HeadlessCapability[];
   envIndicators: string[];
   configIndicators: (home: string) => Array<{ label: string; path: string }>;
+  profileConfigPaths: (home: string, workspaceName: string) => string[];
+  buildExecArgs: (request: AIRequest) => string[];
 }
 
 const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
@@ -61,6 +63,17 @@ const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
         path: join(home, ".config", "opencode", "opencode.json"),
       },
     ],
+    profileConfigPaths: (home, ws) => [
+      join(home, ".stridectl", "profiles", ws, "opencode", "opencode.json"),
+    ],
+    buildExecArgs: (req) => [
+      "run",
+      "--format",
+      "json",
+      ...(req.model ? ["--model", req.model] : []),
+      ...(req.extraArgs ?? []),
+      req.prompt,
+    ],
   },
   codex: {
     id: "codex",
@@ -73,6 +86,16 @@ const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
         label: "~/.codex/config.toml",
         path: join(home, ".codex", "config.toml"),
       },
+    ],
+    profileConfigPaths: (home, ws) => [
+      join(home, ".stridectl", "profiles", ws, "codex", "config.toml"),
+    ],
+    buildExecArgs: (req) => [
+      "exec",
+      "--json",
+      ...(req.model ? ["--model", req.model] : []),
+      ...(req.extraArgs ?? []),
+      req.prompt,
     ],
   },
   goose: {
@@ -92,8 +115,63 @@ const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
         path: join(home, ".config", "goose", "config.yaml"),
       },
     ],
+    profileConfigPaths: (home, ws) => [
+      join(home, ".stridectl", "profiles", ws, "goose", "config.yaml"),
+    ],
+    buildExecArgs: (req) => [
+      "run",
+      "--text",
+      req.prompt,
+      ...(req.extraArgs ?? []),
+    ],
   },
 };
+
+/** Normalize a single stdout line (JSONL or plain text) into a Co-CLI AIEvent. */
+export function normalizeBackendLine(
+  backendId: BackendId,
+  line: string
+): AIEvent | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const timestamp = new Date().toISOString();
+
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const rawType = String(parsed.type ?? "").toLowerCase();
+      if (rawType === "telemetry" || rawType === "usage" || parsed.tokens || parsed.costUsd !== undefined) {
+        return { type: "telemetry", payload: { backendId, ...parsed }, timestamp };
+      }
+      if (rawType === "tool" || rawType === "tool_use" || rawType === "tool_call") {
+        return { type: "tool", payload: { backendId, ...parsed }, timestamp };
+      }
+      if (rawType === "error") {
+        return { type: "error", payload: { backendId, ...parsed }, timestamp };
+      }
+      if (rawType === "done" || rawType === "complete") {
+        return { type: "done", payload: { backendId, ...parsed }, timestamp };
+      }
+      return {
+        type: "text",
+        payload: {
+          backendId,
+          text: String(parsed.text ?? parsed.content ?? parsed.message ?? trimmed),
+          raw: parsed,
+        },
+        timestamp,
+      };
+    } catch {
+      // Fall through to plain text event
+    }
+  }
+
+  return {
+    type: "text",
+    payload: { backendId, text: trimmed },
+    timestamp,
+  };
+}
 
 async function fileExists(target: string): Promise<boolean> {
   try {
@@ -143,40 +221,43 @@ export function createBackendAdapter(
   const spec = BACKEND_SPECS[id];
   const getHome = () => options.homeDir ?? homedir();
   const getEnv = () => options.env ?? process.env;
+  const activeProcesses = new Map<string, ChildProcess>();
+
+  async function discoverImpl(): Promise<BackendInfo> {
+    const home = getHome();
+    const env = getEnv();
+    const sandboxBin = join(home, ".stridectl", "bin", spec.binary);
+
+    let binaryPath: string | null = null;
+    let source: BackendInfo["source"] = "none";
+
+    if (await fileExists(sandboxBin)) {
+      binaryPath = sandboxBin;
+      source = "sandbox";
+    } else {
+      const fromPath = await locateInPath(spec.binary, env);
+      if (fromPath) {
+        binaryPath = fromPath;
+        source = "path";
+      }
+    }
+
+    const version = binaryPath ? await probeVersion(binaryPath, env) : null;
+
+    return {
+      id,
+      installed: binaryPath !== null,
+      binaryPath,
+      source,
+      version,
+      headlessCapabilities: [...spec.headlessCapabilities],
+    };
+  }
 
   return {
     id,
 
-    async discover(): Promise<BackendInfo> {
-      const home = getHome();
-      const env = getEnv();
-      const sandboxBin = join(home, ".stridectl", "bin", spec.binary);
-
-      let binaryPath: string | null = null;
-      let source: BackendInfo["source"] = "none";
-
-      if (await fileExists(sandboxBin)) {
-        binaryPath = sandboxBin;
-        source = "sandbox";
-      } else {
-        const fromPath = await locateInPath(spec.binary, env);
-        if (fromPath) {
-          binaryPath = fromPath;
-          source = "path";
-        }
-      }
-
-      const version = binaryPath ? await probeVersion(binaryPath, env) : null;
-
-      return {
-        id,
-        installed: binaryPath !== null,
-        binaryPath,
-        source,
-        version,
-        headlessCapabilities: [...spec.headlessCapabilities],
-      };
-    },
+    discover: discoverImpl,
 
     async checkAuthentication(): Promise<AuthStatus> {
       const home = getHome();
@@ -221,20 +302,137 @@ export function createBackendAdapter(
       };
     },
 
-    async prepare(_workspace: WorkspaceRef): Promise<BackendConfig> {
-      throw new Stage1BoundaryError(id, "prepare");
+    async prepare(workspace: WorkspaceRef): Promise<BackendConfig> {
+      const home = getHome();
+      return {
+        id,
+        configPaths: spec.profileConfigPaths(home, workspace.name),
+      };
     },
 
-    async execute(_request: AIRequest): Promise<AIExecution> {
-      throw new Stage1BoundaryError(id, "execute");
+    async execute(request: AIRequest): Promise<AIExecution> {
+      const info = await discoverImpl();
+      if (!info.installed || !info.binaryPath) {
+        throw new Error(`backend_not_installed:${id}`);
+      }
+      const args = spec.buildExecArgs(request);
+      const executionId = `${id}-${randomUUID().slice(0, 8)}`;
+      const child = spawn(info.binaryPath, args, {
+        cwd: request.cwd ?? request.workspace?.rootDir ?? process.cwd(),
+        env: getEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      activeProcesses.set(executionId, child);
+      child.once("close", () => {
+        activeProcesses.delete(executionId);
+      });
+
+      return {
+        executionId,
+        backendId: id,
+        pid: child.pid,
+        binaryPath: info.binaryPath,
+        args,
+        startedAt: new Date().toISOString(),
+      };
     },
 
-    stream(_execution: AIExecution): AsyncIterable<AIEvent> {
-      throw new Stage1BoundaryError(id, "stream");
+    async *stream(execution: AIExecution): AsyncIterable<AIEvent> {
+      const child = activeProcesses.get(execution.executionId);
+      if (!child) {
+        throw new Error(`execution_not_found:${execution.executionId}`);
+      }
+
+      const queue: AIEvent[] = [];
+      let done = false;
+      let wake: (() => void) | null = null;
+      const push = (ev: AIEvent) => {
+        queue.push(ev);
+        if (wake) {
+          const fn = wake;
+          wake = null;
+          fn();
+        }
+      };
+
+      let stdoutBuf = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? "";
+        for (const line of lines) {
+          const ev = normalizeBackendLine(id, line);
+          if (ev) push(ev);
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8").trim();
+        if (text) {
+          push({
+            type: "error",
+            payload: { backendId: id, message: text },
+            timestamp: new Date().toISOString(),
+          });
+        }
+      });
+
+      child.once("close", (code, signal) => {
+        if (stdoutBuf.trim()) {
+          const ev = normalizeBackendLine(id, stdoutBuf);
+          if (ev) push(ev);
+        }
+        push({
+          type: "done",
+          payload: { backendId: id, exitCode: code, signal: signal ?? null },
+          timestamp: new Date().toISOString(),
+        });
+        done = true;
+        if (wake) {
+          const fn = wake;
+          wake = null;
+          fn();
+        }
+      });
+
+      while (!done || queue.length > 0) {
+        if (queue.length > 0) {
+          yield queue.shift()!;
+        } else if (!done) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+      }
     },
 
-    async terminate(_execution: AIExecution): Promise<void> {
-      throw new Stage1BoundaryError(id, "terminate");
+    async terminate(execution: AIExecution): Promise<void> {
+      const child = activeProcesses.get(execution.executionId);
+      if (!child || child.killed || child.exitCode !== null) {
+        activeProcesses.delete(execution.executionId);
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+          resolve();
+        }, 1000);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      activeProcesses.delete(execution.executionId);
     },
   };
 }

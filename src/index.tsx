@@ -7,6 +7,7 @@ import { compileAllProfiles } from "./adapters/opencode.js";
 import { runBackendDoctor } from "./adapters/backends.js";
 import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
+import { getSessionRecord, listSessionRecords } from "./runtime/sessions.js";
 import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
 import {
   launchEngineProcess,
@@ -476,6 +477,45 @@ keysCmd
     }
     const removed = await removeProviderKey(provider as ProviderId);
     console.log(removed ? `Removed ${provider} key.` : `No stored key found for ${provider}.`);
+  });
+
+const sessionCmd = program
+  .command("session")
+  .description("Inspect unified Co-CLI sessions stored under ~/.stridectl/sessions");
+
+sessionCmd
+  .command("list")
+  .description("List recorded Co-CLI sessions")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const records = await listSessionRecords();
+    if (opts.json) {
+      console.log(JSON.stringify(records, null, 2));
+      return;
+    }
+    if (records.length === 0) {
+      console.log("No sessions recorded.");
+      return;
+    }
+    for (const r of records) {
+      console.log(
+        `${r.sessionId}  [${r.backendId}]  ${r.status}  events=${r.eventCount}  tokens=${r.telemetry.inputTokens}in/${r.telemetry.outputTokens}out  ($${r.telemetry.costUsd.toFixed(4)})`
+      );
+    }
+  });
+
+sessionCmd
+  .command("inspect <id>")
+  .description("Inspect a single Co-CLI session by ID")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (id: string) => {
+    const record = await getSessionRecord(id);
+    if (!record) {
+      console.error(`Session "${id}" not found.`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify(record, null, 2));
   });
 
 program.parse();

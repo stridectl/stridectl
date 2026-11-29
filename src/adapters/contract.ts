@@ -49,12 +49,19 @@ export interface AIRequest {
   prompt: string;
   model?: string;
   workspace?: WorkspaceRef;
+  /** Optional extra args passed after backend headless flags. */
+  extraArgs?: string[];
+  /** Optional working directory override. */
+  cwd?: string;
 }
 
 export interface AIExecution {
   executionId: string;
   backendId: BackendId;
   pid?: number;
+  binaryPath?: string;
+  args?: string[];
+  startedAt?: string;
 }
 
 export interface AIEvent {
