@@ -29,6 +29,7 @@ import {
   type ProviderId,
 } from "./team/keys.js";
 import { syncOrgProfile } from "./team/sync.js";
+import { SessionView } from "./tui/SessionView.js";
 
 function DoctorView({ report }: { report: DiscoveryReport }) {
   return (
@@ -69,6 +70,7 @@ function LauncherView({
   dryRun?: boolean;
 }) {
   const [status, setStatus] = useState("Initializing...");
+  const [attachedUrl, setAttachedUrl] = useState<string | null>(null);
   const [plan, setPlan] = useState<EngineSpawnPlan | null>(null);
   const [awaitingConfirm, setAwaitingConfirm] = useState(false);
 
@@ -106,7 +108,7 @@ function LauncherView({
       const client = createOpencodeClient({ baseUrl: attachUrl });
       client.config
         .get()
-        .then(() => setStatus(`Attached to OpenCode server at ${attachUrl}`))
+        .then(() => setAttachedUrl(attachUrl))
         .catch((err: Error) => setStatus(`Attach failed: ${err.message}`));
       return;
     }
@@ -139,6 +141,10 @@ function LauncherView({
       );
     });
   }, [attachUrl, spawnRequested, engine, profile, autoConfirm, dryRun]);
+
+  if (attachedUrl) {
+    return <SessionView baseUrl={attachedUrl} profile={profile} />;
+  }
 
   return (
     <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
