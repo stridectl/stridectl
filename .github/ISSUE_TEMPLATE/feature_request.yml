@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new Co-CLI capability, command, or UX improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or pain point does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired CLI/adapter behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Co-CLI Architectural Alignment
+      options:
+        - label: Preserves delegated native provider authentication (no credential extraction or impersonation)
+          required: true
+        - label: Does not require forking a native AI CLI
+          required: true

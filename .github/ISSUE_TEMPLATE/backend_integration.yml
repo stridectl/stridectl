@@ -1,0 +1,35 @@
+name: Backend Integration Proposal
+description: Propose a new native AI CLI adapter implementing AIBackendAdapter
+title: "[backend]: "
+labels: ["backend-adapter"]
+body:
+  - type: input
+    id: backend_name
+    attributes:
+      label: Native AI CLI name & URL
+      placeholder: "e.g., Aider (https://aider.chat)"
+    validations:
+      required: true
+  - type: textarea
+    id: headless_interface
+    attributes:
+      label: Supported headless / structured protocol
+      description: JSON/JSONL CLI flags, SDK, or streaming protocol supported by the native CLI.
+    validations:
+      required: true
+  - type: textarea
+    id: auth_signals
+    attributes:
+      label: Non-invasive authentication detection signals
+      description: Environment variable names or config file paths indicating native auth is configured (no secret extraction).
+    validations:
+      required: true
+  - type: checkboxes
+    id: contract
+    attributes:
+      label: AIBackendAdapter Contract Confirmation
+      options:
+        - label: Native CLI remains unmodified and owns provider authentication
+          required: true
+        - label: Can be tested completely offline with a fake local binary
+          required: true

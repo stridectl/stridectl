@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a defect in StrideCtl CLI, adapters, supervision, or session handling
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands run (redact any secrets or tokens).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: StrideCtl & Node.js version
+      placeholder: "stridectl 0.3.0, Node v22.x, Linux/macOS/Windows"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Affected backend (if any)
+      options:
+        - None / Core CLI
+        - OpenCode
+        - Codex
+        - Goose
+        - Multiple

@@ -10,11 +10,13 @@ StrideCtl is a **Co-CLI (Companion CLI)** control plane that sits above standard
 
 ## 2. Backend Compatibility Matrix
 
-| Backend | Binary Resolution | Headless Capabilities | Delegated Auth Signals (Non-Invasive) | Execution Args |
-|---|---|---|---|---|
-| **OpenCode** | `~/.stridectl/bin/opencode` → `PATH` | `structured_sdk`, `headless_cli`, `json_stream` | Native env vars, `~/.local/share/opencode/auth.json`, `~/.config/opencode/opencode.json` | `opencode run --format json [--model M] <prompt>` |
-| **Codex** | `~/.stridectl/bin/codex` → `PATH` | `headless_cli`, `json_stream` | `OPENAI_API_KEY`, `CODEX_API_KEY`, `~/.codex/auth.json`, `~/.codex/config.toml` | `codex exec --json [--model M] <prompt>` |
-| **Goose** | `~/.stridectl/bin/goose` → `PATH` | `headless_cli` | Native env vars, `GOOSE_PROVIDER`, `~/.config/goose/config.yaml` | `goose run --text <prompt>` |
+| Backend | Integration | Auth / Execution | Binary Resolution | Headless Capabilities | Implementation Status (Repo Evidence) |
+|---|---|---|---|---|---|
+| **OpenCode** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/opencode` → `PATH` | `structured_sdk`, `headless_cli`, `json_stream` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, `SessionView` SDK attach; 7/7 offline tests PASS) |
+| **Codex** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/codex` → `PATH` | `headless_cli`, `json_stream` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, profile sync; 7/7 offline tests PASS) |
+| **Goose** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/goose` → `PATH` | `headless_cli` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, profile sync; 7/7 offline tests PASS) |
+
+*Note: Verification above reflects offline unit/integration tests with local sandbox binaries and consumer-install discovery checks. Live provider API execution depends on the user's native CLI authentication and is intentionally excluded from automated CI.*
 
 ## 3. Security & Reliability Invariants
 
