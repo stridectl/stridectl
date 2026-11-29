@@ -11,6 +11,15 @@ import {
   prepareOpenCodeSpawn,
   type SpawnPlan,
 } from "./runtime/spawner.js";
+import {
+  DEFAULT_API_BASE_URL,
+  clearAuthSession,
+  loadAuthSession,
+  pollDeviceToken,
+  requestDeviceCode,
+  saveAuthSession,
+} from "./team/auth.js";
+import { syncOrgProfile } from "./team/sync.js";
 
 function DoctorView({ report }: { report: DiscoveryReport }) {
   return (
@@ -146,31 +155,111 @@ program
   });
 
 program
-  .command("sync")
-  .description("Compile workspace.yaml into isolated OpenCode, Codex, and Goose profiles offline")
-  .option("-f, --file <path>", "Path to canonical workspace.yaml", "workspace.yaml")
+  .command("login")
+  .description("Authenticate with a Stridectl team control plane via OAuth device flow")
+  .option("--api-url <url>", "Control plane API base URL", DEFAULT_API_BASE_URL)
+  .option("--dry-run", "Show auth endpoint and store path without network calls")
   .option("--json", "Output machine-readable JSON")
-  .action(async (opts: { file: string; json?: boolean }) => {
+  .action(async (opts: { apiUrl: string; dryRun?: boolean; json?: boolean }) => {
     try {
-      const res = await compileAllProfiles(opts.file);
-      if (opts.json) {
-        console.log(JSON.stringify(res, null, 2));
+      if (opts.dryRun) {
+        const existing = await loadAuthSession();
+        const payload = {
+          dryRun: true,
+          apiUrl: opts.apiUrl,
+          deviceEndpoint: `${opts.apiUrl.replace(/\/+$/, "")}/oauth/device/code`,
+          authenticated: Boolean(existing?.accessToken),
+        };
+        console.log(JSON.stringify(payload, null, 2));
         return;
       }
-      render(
-        <Box flexDirection="column" padding={1} borderStyle="round" borderColor="green">
-          <Text bold color="green">stridectl sync complete</Text>
-          <Text>Workspace: {res.workspaceName}</Text>
-          <Text>Profile Dir: {res.profileDir}</Text>
-          <Text>Generated: opencode.json, codex/config.toml, goose/config.yaml</Text>
-        </Box>
-      );
+
+      const code = await requestDeviceCode({ apiBaseUrl: opts.apiUrl });
+      console.log(`Open ${code.verification_uri} and enter code: ${code.user_code}`);
+      const session = await pollDeviceToken({
+        apiBaseUrl: opts.apiUrl,
+        deviceCode: code.device_code,
+        intervalSec: code.interval,
+      });
+      const storePath = await saveAuthSession(session);
+      if (opts.json) {
+        console.log(JSON.stringify({ authenticated: true, apiUrl: session.apiBaseUrl, storePath }, null, 2));
+        return;
+      }
+      console.log(`Authenticated with ${session.apiBaseUrl} (saved to ${storePath})`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`Sync failed: ${msg}`);
+      console.error(`Login failed: ${msg}`);
       process.exitCode = 1;
     }
   });
+
+program
+  .command("logout")
+  .description("Remove stored Stridectl team credentials from ~/.stridectl/auth.json")
+  .action(async () => {
+    const removed = await clearAuthSession();
+    console.log(removed ? "Logged out (removed ~/.stridectl/auth.json)." : "No stored session found.");
+  });
+
+program
+  .command("sync")
+  .description("Compile workspace.yaml (or remote --org policy) into isolated OpenCode, Codex, and Goose profiles")
+  .option("-f, --file <path>", "Path to canonical workspace.yaml", "workspace.yaml")
+  .option("--org <slug>", "Pull remote workspace.yaml policy for an organization")
+  .option("--api-url <url>", "Override control plane API base URL for --org")
+  .option("--dry-run", "Preview remote --org sync plan without network calls")
+  .option("--json", "Output machine-readable JSON")
+  .action(
+    async (opts: {
+      file: string;
+      org?: string;
+      apiUrl?: string;
+      dryRun?: boolean;
+      json?: boolean;
+    }) => {
+      try {
+        if (opts.org) {
+          const res = await syncOrgProfile({
+            org: opts.org,
+            apiBaseUrl: opts.apiUrl,
+            dryRun: opts.dryRun,
+          });
+          if (opts.json || "dryRun" in res) {
+            console.log(JSON.stringify(res, null, 2));
+            return;
+          }
+          render(
+            <Box flexDirection="column" padding={1} borderStyle="round" borderColor="green">
+              <Text bold color="green">stridectl sync --org {opts.org} complete</Text>
+              <Text>Source: {res.source}</Text>
+              <Text>Profile Dir: {res.profileDir}</Text>
+              <Text>Generated: opencode.json, codex/config.toml, goose/config.yaml</Text>
+            </Box>
+          );
+          return;
+        }
+
+        const res = await compileAllProfiles(opts.file);
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        render(
+          <Box flexDirection="column" padding={1} borderStyle="round" borderColor="green">
+            <Text bold color="green">stridectl sync complete</Text>
+            <Text>Workspace: {res.workspaceName}</Text>
+            <Text>Profile Dir: {res.profileDir}</Text>
+            <Text>Generated: opencode.json, codex/config.toml, goose/config.yaml</Text>
+          </Box>
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`Sync failed: ${msg}`);
+        process.exitCode = 1;
+      }
+    }
+  );
 
 program
   .command("install <tool>")
