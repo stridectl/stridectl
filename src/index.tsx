@@ -177,7 +177,7 @@ function LauncherView({
 const program = new Command()
   .name("stridectl")
   .description("Multi-runtime AI CLI wrapper & team control plane")
-  .version("0.1.0");
+  .version("0.2.0");
 
 program
   .command("doctor")
