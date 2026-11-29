@@ -6,7 +6,8 @@
  * (0700 dir, 0600 files). Supports orphan recovery for interrupted runs.
  * Never stores provider credentials or raw secrets.
  */
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BackendId } from "../adapters/contract.js";
@@ -38,6 +39,7 @@ export interface SessionRecord {
   pid?: number | null;
   startedAt: string;
   endedAt: string | null;
+  durationMs?: number;
   recoveryReason?: string;
   eventCount: number;
   telemetry: SessionTelemetrySummary;
@@ -62,10 +64,12 @@ export async function saveSessionRecord(
   const dir = getSessionsDir(homeDir);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const target = sessionFilePath(record.sessionId, homeDir);
-  await writeFile(target, `${JSON.stringify(record, null, 2)}\n`, {
+  const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(record, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
+  await rename(tmp, target);
   return target;
 }
 

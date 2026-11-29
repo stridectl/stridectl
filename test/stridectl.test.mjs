@@ -453,3 +453,106 @@ test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilienc
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-"));
+  const env = { ...process.env, HOME: tempHome };
+
+  try {
+    const binDir = join(tempHome, ".stridectl", "bin");
+    await mkdir(binDir, { recursive: true });
+
+    // Create 3 fake native backends with distinct JSONL/text output variants
+    for (const [bin, body] of [
+      [
+        "opencode",
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "opencode 1.1.0"; exit 0; fi\nprintf \'{"type":"tool_use","tool":"grep"}\\n{"type":"usage","inputTokens":50,"outputTokens":20,"costUsd":0.001}\\n\'\n',
+      ],
+      [
+        "codex",
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex 2.0.0"; exit 0; fi\nprintf \'{"type":"text","content":"codex reply"}\\n\'\n',
+      ],
+      [
+        "goose",
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "goose 0.9.5"; exit 0; fi\nprintf "plain goose output"\n',
+      ],
+    ]) {
+      const p = join(binDir, bin);
+      await writeFile(p, body, "utf8");
+      await chmod(p, 0o755);
+    }
+
+    const stage5Script = `
+      import assert from "node:assert/strict";
+      import { createBackendAdapter, DEFAULT_BACKEND_IDS } from "./src/adapters/backends.ts";
+      import { ExecutionSupervisor } from "./src/runtime/supervisor.ts";
+      import { saveSessionRecord, getSessionRecord } from "./src/runtime/sessions.ts";
+
+      const homeDir = process.env.HOME;
+      const supervisor = new ExecutionSupervisor({ maxConcurrent: 4, homeDir });
+
+      // 1. Conformance across all 3 backends (opencode, codex, goose)
+      for (const id of DEFAULT_BACKEND_IDS) {
+        const adapter = createBackendAdapter(id, { homeDir, env: process.env });
+        const info = await adapter.discover();
+        assert.equal(info.installed, true, id + " should be discovered");
+        const res = await supervisor.run(adapter, { prompt: "conformance " + id });
+        assert.equal(res.session.status, "completed", id + " should complete");
+        assert.equal(typeof res.session.durationMs, "number");
+        assert.equal(res.events.at(-1).type, "done");
+      }
+
+      // 2. Execution-boundary permission gate refuses rejected tool before spawning
+      const codex = createBackendAdapter("codex", { homeDir, env: process.env });
+      await assert.rejects(
+        () =>
+          supervisor.run(
+            codex,
+            { prompt: "run shell" },
+            {
+              permissionGate: {
+                requiredTools: ["bash"],
+                session: { permissions: [{ tool: "bash", decision: "reject", decidedAt: "t1" }] },
+              },
+            }
+          ),
+        /permission_denied:bash/
+      );
+
+      // 3. Supervisor operational health metrics
+      const health = supervisor.getHealth();
+      assert.equal(health.activeCount, 0);
+      assert.equal(health.totalCompleted, 3);
+      assert.equal(health.totalFailed, 0);
+
+      // 4. Atomic concurrent session writes stay valid JSON
+      await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          saveSessionRecord(
+            {
+              sessionId: "atomic-test",
+              backendId: "opencode",
+              workspace: "ws",
+              status: "completed",
+              startedAt: new Date().toISOString(),
+              endedAt: new Date().toISOString(),
+              eventCount: idx + 1,
+              telemetry: { inputTokens: idx, outputTokens: idx, costUsd: 0 },
+            },
+            homeDir
+          )
+        )
+      );
+      const finalRec = await getSessionRecord("atomic-test", homeDir);
+      assert.equal(finalRec.sessionId, "atomic-test");
+      assert.equal(typeof finalRec.eventCount, "number");
+    `;
+
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage5Script], {
+      cwd: process.cwd(),
+      env,
+    });
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});

@@ -47,6 +47,24 @@ export interface SupervisedRunResult {
   events: AIEvent[];
 }
 
+export interface SupervisorHealth {
+  activeCount: number;
+  maxConcurrent: number;
+  totalCompleted: number;
+  totalFailed: number;
+  totalCancelled: number;
+  avgDurationMs: number;
+}
+
+export interface RunOptions {
+  onEvent?: (event: AIEvent) => void;
+  /** Optional execution-boundary permission gate evaluated before spawning. */
+  permissionGate?: {
+    requiredTools?: string[];
+    session?: Pick<SessionRecord, "permissions">;
+  };
+}
+
 export class ExecutionSupervisor {
   private readonly maxConcurrent: number;
   private readonly homeDir: string;
@@ -54,6 +72,10 @@ export class ExecutionSupervisor {
     string,
     { adapter: AIBackendAdapter; execution: AIExecution }
   >();
+  private totalCompleted = 0;
+  private totalFailed = 0;
+  private totalCancelled = 0;
+  private totalDurationMs = 0;
 
   constructor(options: { maxConcurrent?: number; homeDir?: string } = {}) {
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 4);
@@ -64,17 +86,46 @@ export class ExecutionSupervisor {
     return this.active.size;
   }
 
+  getHealth(): SupervisorHealth {
+    const finished =
+      this.totalCompleted + this.totalFailed + this.totalCancelled;
+    return {
+      activeCount: this.active.size,
+      maxConcurrent: this.maxConcurrent,
+      totalCompleted: this.totalCompleted,
+      totalFailed: this.totalFailed,
+      totalCancelled: this.totalCancelled,
+      avgDurationMs: finished > 0 ? Math.round(this.totalDurationMs / finished) : 0,
+    };
+  }
+
   async run(
     adapter: AIBackendAdapter,
     request: AIRequest,
-    onEvent?: (event: AIEvent) => void
+    onEventOrOptions?: ((event: AIEvent) => void) | RunOptions
   ): Promise<SupervisedRunResult> {
+    const opts: RunOptions =
+      typeof onEventOrOptions === "function"
+        ? { onEvent: onEventOrOptions }
+        : onEventOrOptions ?? {};
+
+    // Execution-boundary permission enforcement (fail closed before spawning).
+    if (opts.permissionGate?.requiredTools?.length && opts.permissionGate.session) {
+      for (const tool of opts.permissionGate.requiredTools) {
+        const verdict = evaluatePermissionPolicy(opts.permissionGate.session, tool);
+        if (verdict === "deny") {
+          throw new Error(`permission_denied:${tool}`);
+        }
+      }
+    }
+
     if (this.active.size >= this.maxConcurrent) {
       throw new Error(
         `concurrency_limit_exceeded:${this.active.size}/${this.maxConcurrent}`
       );
     }
 
+    const startMs = Date.now();
     const execution = await adapter.execute(request);
     this.active.set(execution.executionId, { adapter, execution });
 
@@ -128,14 +179,20 @@ export class ExecutionSupervisor {
           }
         }
 
-        if (onEvent) onEvent(ev);
+        if (opts.onEvent) opts.onEvent(ev);
       }
     } catch {
       finalStatus = "failed";
     } finally {
       await initSave.catch(() => {});
       this.active.delete(execution.executionId);
+      const durationMs = Math.max(0, Date.now() - startMs);
+      this.totalDurationMs += durationMs;
+      if (finalStatus === "completed") this.totalCompleted += 1;
+      else if (finalStatus === "cancelled") this.totalCancelled += 1;
+      else this.totalFailed += 1;
       record.status = finalStatus;
+      record.durationMs = durationMs;
       record.endedAt = new Date().toISOString();
       await saveSessionRecord(record, this.homeDir);
     }
