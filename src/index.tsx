@@ -7,9 +7,10 @@ import { compileAllProfiles } from "./adapters/opencode.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
 import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
 import {
-  launchOpenCodeServer,
-  prepareOpenCodeSpawn,
-  type SpawnPlan,
+  launchEngineProcess,
+  prepareEngineSpawn,
+  type EngineId,
+  type EngineSpawnPlan,
 } from "./runtime/spawner.js";
 import {
   DEFAULT_API_BASE_URL,
@@ -42,32 +43,43 @@ function DoctorView({ report }: { report: DiscoveryReport }) {
   );
 }
 
+const VALID_ENGINES: EngineId[] = ["opencode", "codex", "goose"];
+
 function LauncherView({
   attachUrl,
   spawnRequested,
+  engine = "opencode",
   profile,
   autoConfirm,
   dryRun,
 }: {
   attachUrl?: string;
   spawnRequested?: boolean;
+  engine?: EngineId;
   profile?: string;
   autoConfirm?: boolean;
   dryRun?: boolean;
 }) {
   const [status, setStatus] = useState("Initializing...");
-  const [plan, setPlan] = useState<SpawnPlan | null>(null);
+  const [plan, setPlan] = useState<EngineSpawnPlan | null>(null);
   const [awaitingConfirm, setAwaitingConfirm] = useState(false);
 
-  const executeSpawn = (resolvedPlan: SpawnPlan) => {
+  const executeSpawn = (resolvedPlan: EngineSpawnPlan) => {
+    const envSummary = Object.entries(resolvedPlan.env)
+      .filter(([k]) => k !== "PATH" && k !== "OPENCODE_SERVER_PASSWORD")
+      .map(([k, v]) => `${k}=${v}`)
+      .join(" ");
+
     if (dryRun) {
       setStatus(
-        `[dry-run] Would spawn ${resolvedPlan.binary} ${resolvedPlan.args.join(" ")} (OPENCODE_CONFIG_DIR=${resolvedPlan.profileDir})`
+        `[dry-run] Would spawn [${resolvedPlan.engine}] ${resolvedPlan.binary} ${resolvedPlan.args.join(" ")} (${envSummary})`
       );
       return;
     }
-    const child = launchOpenCodeServer(resolvedPlan);
-    setStatus(`Spawned isolated OpenCode server (PID ${child.pid}) using profile "${profile ?? "default"}"`);
+    const child = launchEngineProcess(resolvedPlan);
+    setStatus(
+      `Spawned isolated ${resolvedPlan.engine} (PID ${child.pid}) using profile "${profile ?? "default"}"`
+    );
   };
 
   useEffect(() => {
@@ -82,14 +94,14 @@ function LauncherView({
 
     // Hard rule: never auto-spawn unless --spawn is explicitly passed
     if (spawnRequested) {
-      prepareOpenCodeSpawn({ profile })
+      prepareEngineSpawn({ engine, profile })
         .then((p) => {
           setPlan(p);
           if (autoConfirm || dryRun) {
             executeSpawn(p);
           } else {
             setAwaitingConfirm(true);
-            setStatus("Confirmation required before spawning opencode serve:");
+            setStatus(`Confirmation required before spawning ${p.engine}:`);
           }
         })
         .catch((err: Error) => setStatus(`Spawn aborted: ${err.message}`));
@@ -102,11 +114,11 @@ function LauncherView({
         .map(([k]) => k);
       setStatus(
         found.length
-          ? `Ready (detected: ${found.join(", ")}). Use --url <endpoint> to attach or --spawn to start isolated server.`
+          ? `Ready (detected: ${found.join(", ")}). Use --url <endpoint> to attach or --spawn --engine <opencode|codex|goose>.`
           : "No AI CLIs detected. Run `stridectl doctor` for environment details."
       );
     });
-  }, [attachUrl, spawnRequested, profile, autoConfirm, dryRun]);
+  }, [attachUrl, spawnRequested, engine, profile, autoConfirm, dryRun]);
 
   return (
     <Box flexDirection="column" padding={1} borderStyle="round" borderColor="cyan">
@@ -117,7 +129,7 @@ function LauncherView({
           <Text>Binary: {plan.binary}</Text>
           <Text>Profile: {plan.profileDir}</Text>
           <Box marginTop={1}>
-            <Text color="yellow">Start isolated headless OpenCode server? (y/N) </Text>
+            <Text color="yellow">Start isolated {plan.engine} process? (y/N) </Text>
             <ConfirmInput
               defaultChoice="cancel"
               onConfirm={() => {
@@ -301,7 +313,8 @@ program
   .command("run", { isDefault: true })
   .description("Launch interactive TUI (attaches to --url by default; never auto-spawns)")
   .option("--url <url>", "Attach to an existing headless OpenCode server URL")
-  .option("--spawn", "Explicitly opt in to spawning an isolated opencode serve instance")
+  .option("--spawn", "Explicitly opt in to spawning an isolated engine process")
+  .option("-e, --engine <engine>", "Target engine (opencode, codex, goose)", "opencode")
   .option("-p, --profile <name>", "Isolated profile name under ~/.stridectl/profiles", "default")
   .option("-y, --yes", "Skip interactive confirmation prompt when --spawn is passed")
   .option("--dry-run", "Print isolated spawn plan without starting any process")
@@ -309,14 +322,21 @@ program
     (opts: {
       url?: string;
       spawn?: boolean;
+      engine?: string;
       profile?: string;
       yes?: boolean;
       dryRun?: boolean;
     }) => {
+      if (opts.engine && !VALID_ENGINES.includes(opts.engine as EngineId)) {
+        console.error(`Invalid engine "${opts.engine}". Must be one of: ${VALID_ENGINES.join(", ")}`);
+        process.exitCode = 1;
+        return;
+      }
       render(
         <LauncherView
           attachUrl={opts.url}
           spawnRequested={opts.spawn}
+          engine={(opts.engine as EngineId) ?? "opencode"}
           profile={opts.profile}
           autoConfirm={opts.yes}
           dryRun={opts.dryRun}

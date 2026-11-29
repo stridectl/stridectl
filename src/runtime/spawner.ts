@@ -5,57 +5,98 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoverEnvironment } from "./discover.js";
 
-export interface SpawnPlan {
+export type EngineId = "opencode" | "codex" | "goose";
+
+export interface EngineSpawnPlan {
+  engine: EngineId;
   binary: string;
   args: string[];
   profileDir: string;
-  port: number;
-  password: string;
   env: Record<string, string>;
 }
 
-export async function prepareOpenCodeSpawn(opts: {
+export async function prepareEngineSpawn(opts: {
+  engine?: EngineId;
   profile?: string;
   port?: number;
   baseDir?: string;
-}): Promise<SpawnPlan> {
+  extraEnv?: Record<string, string>;
+}): Promise<EngineSpawnPlan> {
+  const engine: EngineId = opts.engine ?? "opencode";
   const baseDir = opts.baseDir ?? join(homedir(), ".stridectl");
   const profileName = (opts.profile || "default").replace(/[^a-zA-Z0-9_-]/g, "-");
-  const profileDir = join(baseDir, "profiles", profileName);
+  const rootProfileDir = join(baseDir, "profiles", profileName);
 
-  // Prefer sandboxed binary in ~/.stridectl/bin/opencode, fallback to discovered PATH binary
-  const sandboxBin = join(baseDir, "bin", "opencode");
+  // Prefer sandboxed binary in ~/.stridectl/bin/<engine>, fallback to discovered PATH binary
+  const sandboxBin = join(baseDir, "bin", engine);
   let binary: string | null = null;
   try {
     await access(sandboxBin);
     binary = sandboxBin;
   } catch {
     const envReport = await discoverEnvironment();
-    binary = envReport.tools.opencode;
+    binary = envReport.tools[engine];
   }
 
   if (!binary) {
     throw new Error(
-      "OpenCode binary not found. Run `stridectl install opencode` or install opencode globally."
+      `Engine "${engine}" binary not found. Install it or run \`stridectl doctor\` to check PATH.`
     );
   }
 
-  const port = opts.port ?? 0;
-  const password = randomBytes(24).toString("hex");
-  const args = ["serve", "--hostname", "127.0.0.1", "--port", String(port)];
-
-  const env: Record<string, string> = {
-    OPENCODE_CONFIG_DIR: profileDir,
-    OPENCODE_SERVER_PASSWORD: password,
+  const baseEnv: Record<string, string> = {
     PATH: `${join(baseDir, "bin")}:${process.env.PATH ?? ""}`,
+    ...(opts.extraEnv ?? {}),
   };
 
-  return { binary, args, profileDir, port, password, env };
+  if (engine === "opencode") {
+    const port = opts.port ?? 0;
+    const password = randomBytes(24).toString("hex");
+    return {
+      engine,
+      binary,
+      args: ["serve", "--hostname", "127.0.0.1", "--port", String(port)],
+      profileDir: rootProfileDir,
+      env: {
+        ...baseEnv,
+        OPENCODE_CONFIG_DIR: rootProfileDir,
+        OPENCODE_SERVER_PASSWORD: password,
+      },
+    };
+  }
+
+  if (engine === "codex") {
+    const codexDir = join(rootProfileDir, "codex");
+    return {
+      engine,
+      binary,
+      args: [],
+      profileDir: codexDir,
+      env: {
+        ...baseEnv,
+        CODEX_HOME: codexDir,
+      },
+    };
+  }
+
+  // engine === "goose"
+  const gooseDir = join(rootProfileDir, "goose");
+  return {
+    engine,
+    binary,
+    args: ["session"],
+    profileDir: gooseDir,
+    env: {
+      ...baseEnv,
+      GOOSE_CONFIG_DIR: gooseDir,
+    },
+  };
 }
 
-export function launchOpenCodeServer(plan: SpawnPlan): ChildProcess {
+export function launchEngineProcess(plan: EngineSpawnPlan): ChildProcess {
+  const isInteractiveCli = plan.engine === "codex" || plan.engine === "goose";
   return spawn(plan.binary, plan.args, {
     env: { ...process.env, ...plan.env },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: isInteractiveCli ? "inherit" : ["ignore", "pipe", "pipe"],
   });
 }
