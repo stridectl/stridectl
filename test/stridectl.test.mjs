@@ -11,7 +11,7 @@ const CLI = join(process.cwd(), "dist", "index.js");
 
 test("offline doctor, sync, keys, install --dry-run, and spawn --dry-run", async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-test-"));
-  const env = { ...process.env, HOME: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
   try {
     // 1. Offline doctor --json
@@ -284,7 +284,7 @@ test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, a
 
 test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-"));
-  const env = { ...process.env, HOME: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
   try {
     const binDir = join(tempHome, ".stridectl", "bin");
@@ -376,7 +376,7 @@ test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and
 
 test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage4-"));
-  const env = { ...process.env, HOME: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
   try {
     const binDir = join(tempHome, ".stridectl", "bin");
@@ -460,7 +460,7 @@ test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilienc
 
 test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-"));
-  const env = { ...process.env, HOME: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
   try {
     const binDir = join(tempHome, ".stridectl", "bin");
@@ -638,7 +638,7 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-prune-"));
   const outsideDir = await mkdtemp(join(tmpdir(), "stridectl-outside-"));
   const secretSentinel = "sk-prune-secret-sentinel-99999";
-  const env = { ...process.env, HOME: tempHome, OPENAI_API_KEY: secretSentinel };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome, OPENAI_API_KEY: secretSentinel };
 
   const sessionsDir = join(tempHome, ".stridectl", "sessions");
   const prunedDir = join(sessionsDir, ".pruned");
