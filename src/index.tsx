@@ -6,6 +6,7 @@ import { createOpencodeClient } from "@opencode-ai/sdk";
 import { compileAllProfiles } from "./adapters/opencode.js";
 import { runBackendDoctor } from "./adapters/backends.js";
 import { verifyAllAdapters } from "./adapters/verify.js";
+import { planQuotaFanout, type CostTier } from "./runtime/quota-scheduler.js";
 import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
 import {
@@ -639,6 +640,59 @@ program
       );
     }
     if (!report.overallPass) process.exitCode = 1;
+  });
+
+const quotaCmd = program
+  .command("quota")
+  .description("Read-only quota-aware scheduling status and fan-out planning (no execution)");
+
+quotaCmd
+  .command("status")
+  .description("Show pool eligibility decisions and host resource gate status")
+  .option("--json", "Output machine-readable JSON")
+  .option("--allow-billing-guarded", "Include pools explicitly flagged billingGuard: true")
+  .action((opts: { json?: boolean; allowBillingGuarded?: boolean }) => {
+    const plan = planQuotaFanout([], {
+      billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
+    });
+    if (opts.json) {
+      console.log(JSON.stringify({ gate: plan.gate, decisions: plan.decisions, escalation: plan.escalation }, null, 2));
+      return;
+    }
+    console.log(`Resource gate: ${plan.gate.allowed ? "ALLOWED" : `DEFERRED (${plan.gate.reason})`}`);
+    for (const d of plan.decisions) {
+      console.log(`  • ${d.pool} (${d.executor}): ${d.admitted ? d.verdict : `excluded:${d.verdict}`}`);
+    }
+  });
+
+quotaCmd
+  .command("plan")
+  .description("Compute a deterministic read-only quota fan-out plan (no process spawning)")
+  .option("--workloads <count>", "Number of read-only workloads to plan", "1")
+  .option("--allow-mutating", "Allow mutating workloads")
+  .option("--allow-billing-guarded", "Include pools explicitly flagged billingGuard: true")
+  .option("--max-tier <tier>", "Maximum cost tier (local|daily|weekly|monthly)")
+  .option("--json", "Output machine-readable JSON")
+  .action((opts: { workloads: string; allowMutating?: boolean; allowBillingGuarded?: boolean; maxTier?: string; json?: boolean }) => {
+    const count = Math.max(0, Number.parseInt(opts.workloads, 10) || 0);
+    const maxCostTier = opts.maxTier as CostTier | undefined;
+    const workloads = Array.from({ length: count }, (_, i) => ({
+      id: `workload-${i + 1}`,
+      readOnly: !opts.allowMutating,
+      ...(maxCostTier ? { maxCostTier } : {}),
+    }));
+    const plan = planQuotaFanout(workloads, {
+      allowMutating: Boolean(opts.allowMutating),
+      billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(`Planned ${plan.assignments.length}/${count} workloads (deferred=${plan.deferred.length}, escalation=${plan.escalation})`);
+    for (const a of plan.assignments) {
+      console.log(`  • ${a.workloadId} -> ${a.pool} (${a.executor}, ${a.verdict})`);
+    }
   });
 
 program.parse();

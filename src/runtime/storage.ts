@@ -47,6 +47,13 @@ export interface QuotaRecord {
   limit: number;
   resetAt: string | null;
   unit: "tokens" | "cost" | "requests";
+  remainingPct?: number | null;
+  cooldownUntil?: string | null;
+  callsIn5hWindow?: number;
+  oldestCallAtMs?: number | null;
+  quotaWindow?: "day" | "week" | "month";
+  source?: "ledger" | "provider" | "operator" | "default";
+  observedAt?: string;
 }
 
 export interface ConversationStoreIntegrityResult {
@@ -295,5 +302,18 @@ export class ConversationStore {
   async getQuotaRecord(key: string): Promise<QuotaRecord | null> {
     const all = await this.readJsonFile<Record<string, QuotaRecord>>("quota-records.json");
     return key in all ? all[key]! : null;
+  }
+
+  async listQuotaRecords(): Promise<QuotaRecord[]> {
+    const all = await this.readJsonFile<Record<string, QuotaRecord>>("quota-records.json");
+    return Object.values(all);
+  }
+
+  async deleteQuotaRecord(key: string): Promise<boolean> {
+    const all = await this.readJsonFile<Record<string, QuotaRecord>>("quota-records.json");
+    if (!(key in all)) return false;
+    delete all[key];
+    await this.writeJsonFile("quota-records.json", all);
+    return true;
   }
 }
