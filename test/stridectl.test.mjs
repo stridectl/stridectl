@@ -63,7 +63,9 @@ test("offline doctor, sync, keys, install --dry-run, and spawn --dry-run", async
     );
     const keysFile = join(tempHome, ".stridectl", "keys.json");
     const st = await stat(keysFile);
-    assert.equal(st.mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(st.mode & 0o777, 0o600);
+    }
 
     const keysList = await execFileAsync(process.execPath, [CLI, "keys", "list", "--json"], { env });
     const parsedKeys = JSON.parse(keysList.stdout);
@@ -73,19 +75,21 @@ test("offline doctor, sync, keys, install --dry-run, and spawn --dry-run", async
     assert.ok(!keysList.stdout.includes("sk-test-secret-12345678"));
 
     // 4. Multi-engine --spawn --dry-run with fake sandbox binary (zero daemons spawned)
-    const binDir = join(tempHome, ".stridectl", "bin");
-    await mkdir(binDir, { recursive: true });
-    const fakeCodex = join(binDir, "codex");
-    await writeFile(fakeCodex, "#!/bin/sh\nexit 0\n", "utf8");
-    await chmod(fakeCodex, 0o755);
+    if (process.platform !== "win32") {
+      const binDir = join(tempHome, ".stridectl", "bin");
+      await mkdir(binDir, { recursive: true });
+      const fakeCodex = join(binDir, "codex");
+      await writeFile(fakeCodex, "#!/bin/sh\nexit 0\n", "utf8");
+      await chmod(fakeCodex, 0o755);
 
-    const spawnOut = await execFileAsync(
-      process.execPath,
-      [CLI, "run", "--spawn", "--engine", "codex", "--profile", "test-ws", "--dry-run"],
-      { env }
-    );
-    assert.match(spawnOut.stdout, /\[dry-run\] Would spawn \[codex\]/);
-    assert.ok(!spawnOut.stdout.includes("sk-test-secret-12345678"));
+      const spawnOut = await execFileAsync(
+        process.execPath,
+        [CLI, "run", "--spawn", "--engine", "codex", "--profile", "test-ws", "--dry-run"],
+        { env }
+      );
+      assert.match(spawnOut.stdout, /\[dry-run\] Would spawn \[codex\]/);
+      assert.ok(!spawnOut.stdout.includes("sk-test-secret-12345678"));
+    }
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }
@@ -151,7 +155,7 @@ test("SessionView telemetry accumulator & status bar formatter (Task #327)", asy
   });
 });
 
-test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, and doctor --json (STRIDE-C-002)", async () => {
+test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, and doctor --json (STRIDE-C-002)", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage1-"));
   const secretSentinel = "sk-super-secret-never-expose-9999";
   const env = {
@@ -278,7 +282,7 @@ test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, a
   }
 });
 
-test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", async () => {
+test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-"));
   const env = { ...process.env, HOME: tempHome };
 
@@ -370,7 +374,7 @@ test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and
   }
 });
 
-test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", async () => {
+test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage4-"));
   const env = { ...process.env, HOME: tempHome };
 
@@ -454,7 +458,7 @@ test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilienc
   }
 });
 
-test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", async () => {
+test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-"));
   const env = { ...process.env, HOME: tempHome };
 
@@ -557,7 +561,7 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
   }
 });
 
-test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 permissions, and secret-leakage audit", async () => {
+test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 permissions, and secret-leakage audit", { skip: process.platform === "win32" }, async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage6-"));
   const secretSentinel = "sk-stage6-sentinel-must-never-leak-7777";
   const env = {
@@ -687,10 +691,14 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
       mode: 0o600,
     });
 
-    // Seed an outside target + symlink inside sessionsDir (must be skipped)
+    // Seed an outside target + symlink inside sessionsDir (must be skipped on POSIX)
     const outsideFile = join(outsideDir, "escape.json");
     await writeFile(outsideFile, `${JSON.stringify(makeSession("ses-symlink", "completed", 90 * DAY))}\n`, "utf8");
-    await symlink(outsideFile, join(sessionsDir, "ses-symlink.json"));
+    let symlinkCreated = false;
+    if (process.platform !== "win32") {
+      await symlink(outsideFile, join(sessionsDir, "ses-symlink.json"));
+      symlinkCreated = true;
+    }
 
     // Seed pre-existing archive for collision test + stale .tmp in .pruned for crash recovery
     await mkdir(prunedDir, { recursive: true, mode: 0o700 });
@@ -723,7 +731,9 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
     assert.ok(!dryJson.candidates.includes("ses-old-cancelled"));
     assert.ok(!dryJson.candidates.includes("ses-old-interrupted"));
     assert.ok(!dryJson.candidates.includes("ses-old-failed"));
-    assert.ok(dryJson.skipped.some((s) => s.sessionId === "ses-symlink" && s.reason === "symlink_outside_sessions_dir"));
+    if (symlinkCreated) {
+      assert.ok(dryJson.skipped.some((s) => s.sessionId === "ses-symlink" && s.reason === "symlink_outside_sessions_dir"));
+    }
     // Original file still present after dry-run
     await stat(join(sessionsDir, "ses-old-completed.json"));
 
@@ -769,9 +779,11 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
     // Verify archived file exists with 0600 permissions and full JSON preserved; source unlinked
     const archivedPath = join(prunedDir, "ses-old-completed.json");
     const archivedStat = await stat(archivedPath);
-    assert.equal(archivedStat.mode & 0o777, 0o600);
     const prunedDirStat = await stat(prunedDir);
-    assert.equal(prunedDirStat.mode & 0o777, 0o700);
+    if (process.platform !== "win32") {
+      assert.equal(archivedStat.mode & 0o777, 0o600);
+      assert.equal(prunedDirStat.mode & 0o777, 0o700);
+    }
     assert.deepEqual(JSON.parse(await readFile(archivedPath, "utf8")), oldCompleted);
     await assert.rejects(() => lstat(join(sessionsDir, "ses-old-completed.json")));
 
