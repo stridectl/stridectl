@@ -11,6 +11,7 @@ import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js
 import {
   getSessionRecord,
   listSessionRecords,
+  pruneSessions,
   recoverOrphanedSessions,
 } from "./runtime/sessions.js";
 import { TOOL_CATALOG, installTool, type ToolSpec } from "./runtime/installer.js";
@@ -538,6 +539,48 @@ sessionCmd
         ? "No orphaned sessions found."
         : `Recovered ${recovered.length} orphaned session(s): ${recovered.map((r) => r.sessionId).join(", ")}`
     );
+  });
+
+sessionCmd
+  .command("prune")
+  .description("Archive completed sessions older than a retention period (dry-run by default)")
+  .option("--older-than <duration>", "Retention threshold (e.g. 30d, 12h, 15m, 45s)", "30d")
+  .option("--dry-run", "Report qualifying sessions without modifying files (default)")
+  .option("--apply", "Archive qualifying sessions into ~/.stridectl/sessions/.pruned/")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { olderThan?: string; dryRun?: boolean; apply?: boolean; json?: boolean }) => {
+    if (opts.dryRun && opts.apply) {
+      console.error("Error: --dry-run and --apply cannot be combined.");
+      process.exitCode = 1;
+      return;
+    }
+    const dryRun = !opts.apply;
+    try {
+      const result = await pruneSessions({
+        olderThan: opts.olderThan ?? "30d",
+        dryRun,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else if (result.dryRun) {
+        console.log(
+          result.candidates.length === 0
+            ? `[dry-run] No completed sessions older than ${result.olderThan} to archive.`
+            : `[dry-run] Would archive ${result.candidates.length} session(s) older than ${result.olderThan}: ${result.candidates.join(", ")}`
+        );
+      } else {
+        console.log(
+          `Archived ${result.archived.length} session(s) older than ${result.olderThan} (skipped=${result.skipped.length}, recoveredTmp=${result.recoveredTmp.length}, errors=${result.errors.length}).`
+        );
+      }
+      if (result.errors.length > 0) {
+        process.exitCode = 1;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Error: ${msg}`);
+      process.exitCode = 1;
+    }
   });
 
 program

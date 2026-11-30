@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -627,5 +627,188 @@ test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 perm
     }
   } finally {
     await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retention, safety, recovery, and permissions", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-prune-"));
+  const outsideDir = await mkdtemp(join(tmpdir(), "stridectl-outside-"));
+  const secretSentinel = "sk-prune-secret-sentinel-99999";
+  const env = { ...process.env, HOME: tempHome, OPENAI_API_KEY: secretSentinel };
+
+  const sessionsDir = join(tempHome, ".stridectl", "sessions");
+  const prunedDir = join(sessionsDir, ".pruned");
+  await mkdir(sessionsDir, { recursive: true, mode: 0o700 });
+
+  const now = Date.now();
+  const isoAgo = (ms) => new Date(now - ms).toISOString();
+  const DAY = 86_400_000;
+
+  const makeSession = (sessionId, status, ageMs, extra = {}) => ({
+    sessionId,
+    backendId: "opencode",
+    workspace: "/tmp/ws",
+    status,
+    startedAt: isoAgo(ageMs + 60_000),
+    endedAt: status === "running" ? null : isoAgo(ageMs),
+    eventCount: 3,
+    telemetry: { inputTokens: 10, outputTokens: 5, costUsd: 0.001 },
+    ...extra,
+  });
+
+  try {
+    // Seed sessions: old completed, recent completed, running, cancelled, interrupted, failed
+    const oldCompleted = makeSession("ses-old-completed", "completed", 45 * DAY);
+    const recentCompleted = makeSession("ses-recent-completed", "completed", 2 * DAY);
+    const oldRunning = makeSession("ses-old-running", "running", 60 * DAY, { pid: 999999 });
+    const oldCancelled = makeSession("ses-old-cancelled", "cancelled", 60 * DAY);
+    const oldInterrupted = makeSession("ses-old-interrupted", "interrupted", 60 * DAY);
+    const oldFailed = makeSession("ses-old-failed", "failed", 60 * DAY);
+    const collisionSession = makeSession("ses-collision", "completed", 50 * DAY);
+
+    for (const rec of [
+      oldCompleted,
+      recentCompleted,
+      oldRunning,
+      oldCancelled,
+      oldInterrupted,
+      oldFailed,
+      collisionSession,
+    ]) {
+      await writeFile(join(sessionsDir, `${rec.sessionId}.json`), `${JSON.stringify(rec, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    }
+
+    // Seed a concurrent *.tmp file in sessionsDir (must be ignored)
+    await writeFile(join(sessionsDir, "ses-inflight.json.1234.abcd.tmp"), '{"partial":true', {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    // Seed an outside target + symlink inside sessionsDir (must be skipped)
+    const outsideFile = join(outsideDir, "escape.json");
+    await writeFile(outsideFile, `${JSON.stringify(makeSession("ses-symlink", "completed", 90 * DAY))}\n`, "utf8");
+    await symlink(outsideFile, join(sessionsDir, "ses-symlink.json"));
+
+    // Seed pre-existing archive for collision test + stale .tmp in .pruned for crash recovery
+    await mkdir(prunedDir, { recursive: true, mode: 0o700 });
+    const preExistingArchive = { ...collisionSession, workspace: "/preserved-original-archive" };
+    await writeFile(join(prunedDir, "ses-collision.json"), `${JSON.stringify(preExistingArchive, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    const staleTmpRec = makeSession("ses-recovered-tmp", "completed", 40 * DAY);
+    await writeFile(join(sessionsDir, "ses-recovered-tmp.json"), `${JSON.stringify(staleTmpRec, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await writeFile(
+      join(prunedDir, "ses-recovered-tmp.json.4242.deadbeef.tmp"),
+      `${JSON.stringify(staleTmpRec, null, 2)}\n`,
+      { encoding: "utf8", mode: 0o600 }
+    );
+
+    // 1. Default dry-run (no --apply): reports candidates, mutates nothing, no secret leakage
+    const dryOut = await execFileAsync(process.execPath, [CLI, "session", "prune", "--json"], { env });
+    assert.ok(!dryOut.stdout.includes(secretSentinel), "secret leaked in dry-run prune output");
+    const dryJson = JSON.parse(dryOut.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.olderThan, "30d");
+    assert.deepEqual(dryJson.archived, []);
+    assert.ok(dryJson.candidates.includes("ses-old-completed"));
+    assert.ok(!dryJson.candidates.includes("ses-recent-completed"));
+    assert.ok(!dryJson.candidates.includes("ses-old-running"));
+    assert.ok(!dryJson.candidates.includes("ses-old-cancelled"));
+    assert.ok(!dryJson.candidates.includes("ses-old-interrupted"));
+    assert.ok(!dryJson.candidates.includes("ses-old-failed"));
+    assert.ok(dryJson.skipped.some((s) => s.sessionId === "ses-symlink" && s.reason === "symlink_outside_sessions_dir"));
+    // Original file still present after dry-run
+    await stat(join(sessionsDir, "ses-old-completed.json"));
+
+    // 2. Invalid / zero / negative --older-than and conflicting flags fail closed (exit 1)
+    for (const badArgs of [
+      [CLI, "session", "prune", "--older-than", "0d"],
+      [CLI, "session", "prune", "--older-than", "-5d"],
+      [CLI, "session", "prune", "--older-than", "30"],
+      [CLI, "session", "prune", "--older-than", "abc"],
+      [CLI, "session", "prune", "--dry-run", "--apply"],
+    ]) {
+      await assert.rejects(
+        () => execFileAsync(process.execPath, badArgs, { env }),
+        (err) => err.code === 1
+      );
+    }
+
+    // 3. Valid --older-than units (2h, 15m, 45s) accepted in dry-run
+    for (const unitSpec of ["7d", "2h", "15m", "45s"]) {
+      const uOut = await execFileAsync(
+        process.execPath,
+        [CLI, "session", "prune", "--older-than", unitSpec, "--json"],
+        { env }
+      );
+      const uJson = JSON.parse(uOut.stdout);
+      assert.equal(uJson.olderThan, unitSpec);
+    }
+
+    // 4. --apply: archives old completed, recovers stale .tmp, preserves collision, skips non-completed/symlink/tmp
+    const applyOut = await execFileAsync(
+      process.execPath,
+      [CLI, "session", "prune", "--older-than", "30d", "--apply", "--json"],
+      { env }
+    );
+    assert.ok(!applyOut.stdout.includes(secretSentinel), "secret leaked in apply prune output");
+    const applyJson = JSON.parse(applyOut.stdout);
+    assert.equal(applyJson.dryRun, false);
+    assert.deepEqual(applyJson.errors, []);
+    assert.deepEqual(applyJson.archived, ["ses-old-completed"]);
+    assert.deepEqual(applyJson.recoveredTmp, ["ses-recovered-tmp"]);
+    assert.ok(applyJson.skipped.some((s) => s.sessionId === "ses-collision" && s.reason === "already_archived"));
+
+    // Verify archived file exists with 0600 permissions and full JSON preserved; source unlinked
+    const archivedPath = join(prunedDir, "ses-old-completed.json");
+    const archivedStat = await stat(archivedPath);
+    assert.equal(archivedStat.mode & 0o777, 0o600);
+    const prunedDirStat = await stat(prunedDir);
+    assert.equal(prunedDirStat.mode & 0o777, 0o700);
+    assert.deepEqual(JSON.parse(await readFile(archivedPath, "utf8")), oldCompleted);
+    await assert.rejects(() => lstat(join(sessionsDir, "ses-old-completed.json")));
+
+    // Verify stale .tmp was recovered into .pruned/ and its source unlinked
+    const recoveredPath = join(prunedDir, "ses-recovered-tmp.json");
+    assert.deepEqual(JSON.parse(await readFile(recoveredPath, "utf8")), staleTmpRec);
+    await assert.rejects(() => lstat(join(sessionsDir, "ses-recovered-tmp.json")));
+
+    // Verify collision archive was NOT overwritten
+    const preservedCollision = JSON.parse(await readFile(join(prunedDir, "ses-collision.json"), "utf8"));
+    assert.equal(preservedCollision.workspace, "/preserved-original-archive");
+
+    // Verify non-completed, recent, *.tmp, and symlink target outside sessionsDir remain intact
+    for (const kept of [
+      "ses-recent-completed.json",
+      "ses-old-running.json",
+      "ses-old-cancelled.json",
+      "ses-old-interrupted.json",
+      "ses-old-failed.json",
+      "ses-inflight.json.1234.abcd.tmp",
+    ]) {
+      await stat(join(sessionsDir, kept));
+    }
+    await stat(outsideFile);
+
+    // 5. Idempotent re-run: 0 newly archived, 0 errors
+    const rerunOut = await execFileAsync(
+      process.execPath,
+      [CLI, "session", "prune", "--older-than", "30d", "--apply", "--json"],
+      { env }
+    );
+    const rerunJson = JSON.parse(rerunOut.stdout);
+    assert.deepEqual(rerunJson.archived, []);
+    assert.deepEqual(rerunJson.recoveredTmp, []);
+    assert.deepEqual(rerunJson.errors, []);
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
   }
 });

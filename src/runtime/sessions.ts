@@ -7,9 +7,9 @@
  * Never stores provider credentials or raw secrets.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { BackendId } from "../adapters/contract.js";
 
 export type SessionStatus =
@@ -165,4 +165,264 @@ export async function recordPermissionDecision(
   };
   await saveSessionRecord(updated, homeDir);
   return updated;
+}
+
+const RETENTION_UNITS_MS: Record<string, number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+};
+
+/**
+ * Parse a strict retention duration string (`<positive-int><d|h|m|s>`, e.g. `30d`, `12h`).
+ * Rejects zero, negative, missing units, or non-numeric values.
+ */
+export function parseRetentionMs(spec: string): number {
+  const trimmed = String(spec ?? "").trim();
+  const match = /^(\d+)([dhms])$/i.exec(trimmed);
+  if (!match) {
+    throw new Error(`invalid_older_than:${trimmed}`);
+  }
+  const value = Number.parseInt(match[1]!, 10);
+  const unit = match[2]!.toLowerCase();
+  const multiplier = RETENTION_UNITS_MS[unit];
+  if (!Number.isFinite(value) || value <= 0 || !multiplier) {
+    throw new Error(`invalid_older_than:${trimmed}`);
+  }
+  return value * multiplier;
+}
+
+export function getPrunedSessionsDir(homeDir = homedir()): string {
+  return join(getSessionsDir(homeDir), ".pruned");
+}
+
+export interface PruneSessionsOptions {
+  olderThan?: string;
+  dryRun?: boolean;
+  homeDir?: string;
+  nowMs?: number;
+}
+
+export interface PruneSkippedEntry {
+  sessionId: string;
+  reason: string;
+}
+
+export interface PruneErrorEntry {
+  sessionId: string;
+  error: string;
+}
+
+export interface PruneSessionsResult {
+  dryRun: boolean;
+  olderThan: string;
+  cutoffIso: string;
+  candidates: string[];
+  archived: string[];
+  skipped: PruneSkippedEntry[];
+  recoveredTmp: string[];
+  errors: PruneErrorEntry[];
+}
+
+function isContainedPath(targetRealPath: string, rootRealPath: string): boolean {
+  return targetRealPath === rootRealPath || targetRealPath.startsWith(`${rootRealPath}${sep}`);
+}
+
+async function fileExistsLstat(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Archive completed sessions older than `olderThan` into `~/.stridectl/sessions/.pruned/`.
+ * - Dry-run by default (`dryRun: true`).
+ * - Never archives non-completed (`running`, `cancelled`, `interrupted`, `failed`) sessions.
+ * - Excludes `*.tmp` files; verifies symlink containment via `lstat()` + `realpath()`.
+ * - Atomic temp-write (`0600`) -> `rename()` -> JSON equality verification -> `unlink()` source.
+ * - Idempotent on re-run and recovers stale `.pruned/*.tmp` files from interrupted runs.
+ */
+export async function pruneSessions(
+  options: PruneSessionsOptions = {}
+): Promise<PruneSessionsResult> {
+  const olderThan = options.olderThan ?? "30d";
+  const dryRun = options.dryRun ?? true;
+  const homeDir = options.homeDir ?? homedir();
+  const nowMs = options.nowMs ?? Date.now();
+
+  const durationMs = parseRetentionMs(olderThan);
+  const cutoffMs = nowMs - durationMs;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+
+  const result: PruneSessionsResult = {
+    dryRun,
+    olderThan,
+    cutoffIso,
+    candidates: [],
+    archived: [],
+    skipped: [],
+    recoveredTmp: [],
+    errors: [],
+  };
+
+  const sessionsDir = getSessionsDir(homeDir);
+  const prunedDir = getPrunedSessionsDir(homeDir);
+
+  let entries: string[];
+  try {
+    entries = await readdir(sessionsDir);
+  } catch {
+    return result;
+  }
+
+  const realSessionsDir = await realpath(sessionsDir);
+
+  // Crash-recovery for stale `.tmp` files inside `.pruned/` when applying.
+  if (!dryRun && (await fileExistsLstat(prunedDir))) {
+    try {
+      const prunedEntries = await readdir(prunedDir);
+      for (const file of prunedEntries.sort()) {
+        const tmpMatch = /^([a-zA-Z0-9._-]{1,64})\.json\.\d+\.[a-f0-9-]+\.tmp$/.exec(file);
+        if (!tmpMatch) continue;
+        const sessionId = tmpMatch[1]!;
+        const tmpPath = join(prunedDir, file);
+        const tmpStat = await lstat(tmpPath);
+        if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) continue;
+
+        const targetPath = join(prunedDir, `${sessionId}.json`);
+        if (await fileExistsLstat(targetPath)) {
+          await unlink(tmpPath);
+          continue;
+        }
+        try {
+          const rawTmp = await readFile(tmpPath, "utf8");
+          const parsedTmp = JSON.parse(rawTmp) as SessionRecord;
+          if (parsedTmp?.sessionId !== sessionId) continue;
+          await rename(tmpPath, targetPath);
+          await chmod(targetPath, 0o600);
+          result.recoveredTmp.push(sessionId);
+
+          const sourcePath = join(sessionsDir, `${sessionId}.json`);
+          if (await fileExistsLstat(sourcePath)) {
+            const rawSrc = await readFile(sourcePath, "utf8");
+            if (JSON.stringify(JSON.parse(rawSrc)) === JSON.stringify(parsedTmp)) {
+              await unlink(sourcePath);
+            }
+          }
+        } catch {
+          // Leave unreadable stale tmp untouched rather than destroying unknown data
+        }
+      }
+    } catch {
+      // Non-fatal if `.pruned/` is unreadable during recovery scan
+    }
+  }
+
+  for (const file of entries.sort()) {
+    if (file === ".pruned" || file.endsWith(".tmp") || !file.endsWith(".json")) {
+      continue;
+    }
+
+    const candidatePath = join(sessionsDir, file);
+    const fallbackId = file.replace(/\.json$/, "");
+
+    let st;
+    try {
+      st = await lstat(candidatePath);
+    } catch {
+      continue;
+    }
+
+    if (st.isSymbolicLink()) {
+      try {
+        const targetReal = await realpath(candidatePath);
+        if (!isContainedPath(targetReal, realSessionsDir)) {
+          result.skipped.push({ sessionId: fallbackId, reason: "symlink_outside_sessions_dir" });
+          continue;
+        }
+      } catch {
+        result.skipped.push({ sessionId: fallbackId, reason: "symlink_outside_sessions_dir" });
+        continue;
+      }
+    } else if (!st.isFile()) {
+      continue;
+    }
+
+    let raw: string;
+    let record: SessionRecord;
+    try {
+      raw = await readFile(candidatePath, "utf8");
+      record = JSON.parse(raw) as SessionRecord;
+    } catch {
+      result.skipped.push({ sessionId: fallbackId, reason: "corrupt_json" });
+      continue;
+    }
+
+    if (!record?.sessionId || !/^[a-zA-Z0-9._-]{1,64}$/.test(record.sessionId)) {
+      result.skipped.push({ sessionId: fallbackId, reason: "invalid_session_id" });
+      continue;
+    }
+
+    if (record.status !== "completed") {
+      result.skipped.push({ sessionId: record.sessionId, reason: `status_${record.status}` });
+      continue;
+    }
+
+    const refTime = record.endedAt ?? record.startedAt;
+    const refMs = Date.parse(refTime);
+    if (!Number.isFinite(refMs) || refMs >= cutoffMs) {
+      result.skipped.push({ sessionId: record.sessionId, reason: "within_retention" });
+      continue;
+    }
+
+    result.candidates.push(record.sessionId);
+
+    if (dryRun) {
+      continue;
+    }
+
+    try {
+      await mkdir(prunedDir, { recursive: true, mode: 0o700 });
+      await chmod(prunedDir, 0o700);
+
+      const archivePath = join(prunedDir, `${record.sessionId}.json`);
+      if (await fileExistsLstat(archivePath)) {
+        result.skipped.push({ sessionId: record.sessionId, reason: "already_archived" });
+        continue;
+      }
+
+      const tmpPath = join(
+        prunedDir,
+        `${record.sessionId}.json.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      );
+      await writeFile(tmpPath, raw, { encoding: "utf8", mode: 0o600 });
+      await rename(tmpPath, archivePath);
+      await chmod(archivePath, 0o600);
+
+      const verifiedRaw = await readFile(archivePath, "utf8");
+      const verifiedParsed = JSON.parse(verifiedRaw) as SessionRecord;
+      if (JSON.stringify(verifiedParsed) !== JSON.stringify(record)) {
+        await unlink(archivePath);
+        result.errors.push({
+          sessionId: record.sessionId,
+          error: "archive_verification_failed",
+        });
+        continue;
+      }
+
+      await unlink(candidatePath);
+      result.archived.push(record.sessionId);
+    } catch (err) {
+      result.errors.push({
+        sessionId: record.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return result;
 }
