@@ -5,6 +5,7 @@ import { ConfirmInput, PasswordInput } from "@inkjs/ui";
 import { createOpencodeClient } from "@opencode-ai/sdk";
 import { compileAllProfiles } from "./adapters/opencode.js";
 import { runBackendDoctor } from "./adapters/backends.js";
+import { verifyAllAdapters } from "./adapters/verify.js";
 import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
 import {
@@ -575,6 +576,26 @@ program
     console.log(
       `Sessions: ${summary.sessionCount} | Tokens: ${summary.totalInputTokens}in/${summary.totalOutputTokens}out | Cost: $${summary.totalCostUsd.toFixed(4)}`
     );
+  });
+
+program
+  .command("verify")
+  .description("Verify AIBackendAdapter conformance across OpenCode, Codex, and Goose (offline)")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const report = await verifyAllAdapters();
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+      if (!report.overallPass) process.exitCode = 1;
+      return;
+    }
+    console.log(`stridectl verify: ${report.overallPass ? "PASS" : "FAIL"}`);
+    for (const b of Object.values(report.backends)) {
+      console.log(
+        `  • ${b.id}: contract=${b.contractOk ? "PASS" : "FAIL"} installed=${b.discovery.installed} auth=${b.auth.state} (delegated=${b.auth.delegated})`
+      );
+    }
+    if (!report.overallPass) process.exitCode = 1;
   });
 
 program.parse();

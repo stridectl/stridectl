@@ -615,9 +615,15 @@ test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 perm
       [CLI, "session", "list", "--json"],
       [CLI, "session", "inspect", crashedSessionId, "--json"],
       [CLI, "telemetry", "--json"],
+      [CLI, "verify", "--json"],
     ]) {
       const out = await execFileAsync(process.execPath, args, { env });
       assert.ok(!out.stdout.includes(secretSentinel), `secret leaked in ${args.join(" ")}`);
+      if (args.includes("verify")) {
+        const v = JSON.parse(out.stdout);
+        assert.equal(v.overallPass, true);
+        assert.deepEqual(Object.keys(v.backends), ["opencode", "codex", "goose"]);
+      }
     }
   } finally {
     await rm(tempHome, { recursive: true, force: true });
