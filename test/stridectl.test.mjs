@@ -909,3 +909,74 @@ test("STRIDECTL-STORAGE-001: cross-platform ConversationStore CRUD, SHA-256 inte
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("STRIDECTL-SESSION-CONTEXT-001: project-isolated SessionContextManager lifecycle, reconstruction, and archival", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-context-"));
+  try {
+    const script = `
+      import assert from "node:assert/strict";
+      import { SessionContextManager } from "./src/runtime/context.ts";
+      import { ConversationStore } from "./src/runtime/storage.ts";
+
+      (async () => {
+        const home = process.env.TEST_CONTEXT_HOME;
+        let clock = Date.parse("2026-10-01T00:00:00.000Z");
+        const mgr = new SessionContextManager({ homeDir: home, nowMs: () => clock });
+
+        const ctxA = await mgr.createContext("/work/project-a", "opencode", { sessionId: "ctx-a1", projectId: "proj-a" });
+        const ctxB = await mgr.createContext("/work/project-b", "codex", { sessionId: "ctx-b1", projectId: "proj-b" });
+        assert.equal(ctxA.status, "active");
+        assert.equal(ctxA.projectId, "proj-a");
+
+        // Project isolation
+        const listA = await mgr.listContexts("proj-a");
+        assert.equal(listA.length, 1);
+        assert.equal(listA[0]?.sessionId, "ctx-a1");
+
+        // Add message + simulate restart with fresh SessionContextManager instance
+        const store = new ConversationStore(home);
+        await store.addMessage("ctx-a1", {
+          id: "m1",
+          conversationId: "ctx-a1",
+          role: "user",
+          content: "persist across restart",
+          timestamp: new Date(clock).toISOString(),
+        });
+
+        clock += 60_000;
+        const restartedMgr = new SessionContextManager({ homeDir: home, nowMs: () => clock });
+        const reconstructed = await restartedMgr.reconstructContext("ctx-a1");
+        assert.equal(reconstructed.status, "reconstructed");
+        assert.equal(reconstructed.eventCount, 1);
+        assert.equal(reconstructed.projectId, "proj-a");
+
+        // Resume touches lastActivityAt
+        const resumed = await restartedMgr.resumeContext("ctx-a1");
+        assert.equal(resumed.status, "active");
+        assert.equal(resumed.lastActivityAt, new Date(clock).toISOString());
+
+        // Expire ctxA (marks completed + expiresAt), leave ctxB active
+        const expired = await restartedMgr.expireContext("ctx-a1");
+        assert.equal(expired.status, "expired");
+        assert.ok(expired.expiresAt);
+
+        // Advance clock 45 days and archive expired contexts
+        clock += 45 * 86_400_000;
+        const dryRes = await restartedMgr.archiveExpiredContexts({ olderThan: "30d", dryRun: true });
+        assert.deepEqual(dryRes.candidates, ["ctx-a1"]);
+        const applyRes = await restartedMgr.archiveExpiredContexts({ olderThan: "30d", dryRun: false });
+        assert.deepEqual(applyRes.archived, ["ctx-a1"]);
+        assert.deepEqual(applyRes.errors, []);
+        // Active ctxB remains unarchived
+        assert.ok((await restartedMgr.getContext("ctx-b1")) !== null);
+      })().catch((err) => { console.error(err); process.exit(1); });
+    `;
+    const tsxBin = join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+    await execFileAsync(tsxBin, ["-e", script], {
+      env: { ...process.env, TEST_CONTEXT_HOME: tempHome },
+      shell: process.platform === "win32",
+    });
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
