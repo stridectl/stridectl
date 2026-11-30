@@ -824,3 +824,88 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
     await rm(outsideDir, { recursive: true, force: true });
   }
 });
+
+test("STRIDECTL-STORAGE-001: cross-platform ConversationStore CRUD, SHA-256 integrity, and tamper detection", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-storage-"));
+  try {
+    const script = `
+      import assert from "node:assert/strict";
+      import { stat, writeFile } from "node:fs/promises";
+      import { join } from "node:path";
+      import { ConversationStore, CONVERSATION_STORE_SCHEMA_VERSION } from "./src/runtime/storage.ts";
+
+      (async () => {
+      const home = process.env.TEST_STORAGE_HOME;
+      const store = new ConversationStore(home);
+      await store.init();
+
+      const initCheck = await store.checkIntegrity();
+      assert.equal(initCheck.valid, true);
+      assert.equal(initCheck.schemaVersion, CONVERSATION_STORE_SCHEMA_VERSION);
+
+      // Conversations + messages + messageCount
+      const conv = await store.createConversation("conv-1", { name: "Storage Test" });
+      assert.equal(conv.id, "conv-1");
+      await store.addMessage("conv-1", {
+        id: "msg-1",
+        conversationId: "conv-1",
+        role: "user",
+        content: "hello storage",
+        timestamp: new Date().toISOString(),
+      });
+      const updatedConv = await store.getConversation("conv-1");
+      assert.equal(updatedConv?.messageCount, 1);
+      const msgs = await store.getMessages("conv-1");
+      assert.equal(msgs.length, 1);
+
+      // Session metadata, thinking effort, quota records
+      await store.setSessionMeta("active_repo", "stridectl");
+      assert.equal(await store.getSessionMeta("active_repo"), "stridectl");
+
+      await store.addThinkingEffort({
+        id: "te-1",
+        conversationId: "conv-1",
+        model: "nemotron",
+        effortLevel: "medium",
+        costUsd: 0,
+        tokenCount: 1200,
+        decidedAt: new Date().toISOString(),
+      });
+      assert.equal((await store.getAllThinkingEffort()).length, 1);
+
+      await store.setQuotaRecord("opencode-console-nvidia", {
+        key: "opencode-console-nvidia",
+        used: 1,
+        limit: 1000,
+        resetAt: null,
+        unit: "requests",
+      });
+      const qr = await store.getQuotaRecord("opencode-console-nvidia");
+      assert.equal(qr?.used, 1);
+
+      // Verify SHA-256 integrity passes after writes
+      const postCheck = await store.checkIntegrity();
+      assert.equal(postCheck.valid, true);
+
+      // POSIX permissions check
+      if (process.platform !== "win32") {
+        assert.equal((await stat(store.storageDir)).mode & 0o777, 0o700);
+        assert.equal((await stat(join(store.storageDir, "conversations.json"))).mode & 0o777, 0o600);
+      }
+
+      // Tamper detection: modifying conversations.json directly invalidates integrity digest
+      await writeFile(join(store.storageDir, "conversations.json"), "[]\\n", "utf8");
+      const tamperCheck = await store.checkIntegrity();
+      assert.equal(tamperCheck.valid, false);
+      assert.ok(tamperCheck.errors.includes("integrity_digest_mismatch"));
+      })().catch((err) => { console.error(err); process.exit(1); });
+    `;
+    const tsxBin = join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+    await execFileAsync(tsxBin, ["-e", script], {
+      env: { ...process.env, TEST_STORAGE_HOME: tempHome },
+      shell: process.platform === "win32",
+    });
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
