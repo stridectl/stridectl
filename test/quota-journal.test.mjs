@@ -109,9 +109,10 @@ async function expectQuotaError(promise, code) {
 }
 
 test("1. Default state directory resolves beneath the supplied home", () => {
+  const homeDir = "/tmp/example-home";
   assert.equal(
-    getQuotaSchedulerStateDirectory("/tmp/example-home"),
-    "/tmp/example-home/.stridectl/quota-scheduler"
+    getQuotaSchedulerStateDirectory(homeDir),
+    join(homeDir, ".stridectl", "quota-scheduler")
   );
 });
 
