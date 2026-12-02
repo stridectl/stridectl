@@ -635,20 +635,32 @@ program
   .command("verify")
   .description("Verify AIBackendAdapter conformance across OpenCode, Codex, and Goose (offline)")
   .option("--json", "Output machine-readable JSON")
-  .action(async (opts: { json?: boolean }) => {
-    const report = await verifyAllAdapters();
-    if (opts.json) {
-      console.log(JSON.stringify(report, null, 2));
-      if (!report.overallPass) process.exitCode = 1;
-      return;
+  .option("--home <path>", "Use an alternate HOME for isolated, non-invasive verification")
+  .option("--exercise", "Explicitly launch installed backend CLIs for an execution/stream/terminate smoke test; runs in a disposable temporary working directory; may consume provider quota or incur cost")
+  .action(async (opts: { json?: boolean; home?: string; exercise?: boolean }) => {
+    try {
+      const report = await verifyAllAdapters({
+        ...(opts.home ? { homeDir: resolvePath(opts.home) } : {}),
+        exerciseExecution: Boolean(opts.exercise),
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(`stridectl verify: ${report.overallStatus.toUpperCase()}`);
+        for (const b of Object.values(report.backends)) {
+          console.log(
+            `  • ${b.id}: status=${b.status} contract=${b.contractOk ? "PASS" : "FAIL"} discovery=${b.checks.discovery.status} auth=${b.checks.authentication.status} prepare=${b.checks.prepare.status} execution=${b.executionCycle.status}`
+          );
+          for (const reason of b.skippedReasons) console.log(`      skipped: ${reason}`);
+        }
+        console.log(`  • error classification: ${report.errorClassification.status}`);
+      }
+      if (report.overallStatus === "failed") process.exitCode = 1;
+      else if (report.overallStatus === "partial") process.exitCode = 2;
+    } catch {
+      console.error("stridectl verify failed: verification_options_invalid_or_operation_failed");
+      process.exitCode = 1;
     }
-    console.log(`stridectl verify: ${report.overallPass ? "PASS" : "FAIL"}`);
-    for (const b of Object.values(report.backends)) {
-      console.log(
-        `  • ${b.id}: contract=${b.contractOk ? "PASS" : "FAIL"} installed=${b.discovery.installed} auth=${b.auth.state} (delegated=${b.auth.delegated})`
-      );
-    }
-    if (!report.overallPass) process.exitCode = 1;
   });
 
 async function readQuotaJsonRecord(filePath: string, label: string): Promise<Record<string, unknown>> {
