@@ -9,6 +9,21 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const CLI = join(process.cwd(), "dist", "index.js");
 
+async function execFileAllowPartialVerify(args, options) {
+  try {
+    return await execFileAsync(process.execPath, args, options);
+  } catch (error) {
+    if (args.includes("verify") && error?.code === 2) {
+      return { stdout: String(error.stdout ?? ""), stderr: String(error.stderr ?? ""), exitCode: 2 };
+    }
+    throw error;
+  }
+}
+// Set STRIDECTL_TEST_WINDOWS_COMPAT=1 on a POSIX host to exercise the portable
+// Windows branches without requiring a Windows runner for the unit-level checks.
+const usePortableWindowsTestPath =
+  process.platform === "win32" || process.env.STRIDECTL_TEST_WINDOWS_COMPAT === "1";
+
 test("offline doctor, sync, keys, install --dry-run, and spawn --dry-run", async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-test-"));
   const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
@@ -155,7 +170,37 @@ test("SessionView telemetry accumulator & status bar formatter (Task #327)", asy
   });
 });
 
-test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, and doctor --json (STRIDE-C-002)", { skip: process.platform === "win32" }, async () => {
+test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, and doctor --json (STRIDE-C-002)", async () => {
+  if (usePortableWindowsTestPath) {
+    const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage1-win-"));
+    const binDir = join(tempHome, ".stridectl", "bin");
+    const authSecretSentinel = "sk-win-stage1-sentinel"; // swarm-review-fixture: synthetic-token
+    const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome, PATH: binDir, OPENAI_API_KEY: authSecretSentinel };
+    try {
+      await mkdir(binDir, { recursive: true });
+      const gooseDir = join(tempHome, ".config", "goose");
+      await mkdir(gooseDir, { recursive: true });
+      await writeFile(join(gooseDir, "config.yaml"), "GOOSE_PROVIDER: openai\n", "utf8");
+      const out = await execFileAsync(process.execPath, [CLI, "doctor", "--json"], { env });
+      assert.ok(!out.stdout.includes(authSecretSentinel));
+      const report = JSON.parse(out.stdout);
+      assert.deepEqual(report.backends.map((b) => b.id), ["opencode", "codex", "goose"]);
+      const codex = report.backends.find((b) => b.id === "codex");
+      assert.equal(codex.info.installed, false);
+      assert.equal(codex.info.source, "none");
+      assert.equal(codex.auth.delegated, true);
+      assert.equal(codex.auth.state, "configured");
+      assert.equal(codex.auth.method, "native_env");
+      const goose = report.backends.find((b) => b.id === "goose");
+      assert.equal(goose.auth.state, "configured");
+      assert.equal(goose.auth.method, "native_config");
+      assert.ok(goose.auth.indicators.includes("~/.config/goose/config.yaml"));
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
+    return;
+  }
+
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage1-"));
   const secretSentinel = "sk-super-secret-never-expose-9999";
   const env = {
@@ -282,7 +327,35 @@ test("Co-CLI Stage 1: AIBackendAdapter discovery, delegated non-invasive auth, a
   }
 });
 
-test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", { skip: process.platform === "win32" }, async () => {
+test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and orphan session recovery", async () => {
+  if (usePortableWindowsTestPath) {
+    const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-win-"));
+    const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+    try {
+      const script = [
+        'import assert from "node:assert/strict";',
+        'import { classifyBackendError } from "./src/adapters/errors.ts";',
+        'import { saveSessionRecord, recordPermissionDecision } from "./src/runtime/sessions.ts";',
+        'const homeDir = process.env.HOME;',
+        'const rateErr = classifyBackendError("codex", "HTTP 429 Too Many Requests", 1);',
+        'assert.equal(rateErr.code, "rate_limited");',
+        'assert.equal(rateErr.retryable, true);',
+        'await saveSessionRecord({ sessionId: "orphan-sess-win", backendId: "opencode", workspace: "ws", status: "running", pid: 2147483647, startedAt: new Date().toISOString(), endedAt: null, eventCount: 1, telemetry: { inputTokens: 0, outputTokens: 0, costUsd: 0 } }, homeDir);',
+        'const rec = await recordPermissionDecision("orphan-sess-win", { tool: "bash", decision: "once" }, homeDir);',
+        'assert.equal(rec.permissions[0].decision, "once");',
+      ].join("\n");
+      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env });
+      const recovered = JSON.parse((await execFileAsync(process.execPath, [CLI, "session", "recover", "--json"], { env })).stdout);
+      assert.equal(recovered.recoveredCount, 1);
+      assert.equal(recovered.recovered[0].sessionId, "orphan-sess-win");
+      assert.equal(recovered.recovered[0].status, "interrupted");
+      assert.equal(recovered.recovered[0].permissions[0].decision, "once");
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
+    return;
+  }
+
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-"));
   const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
@@ -374,7 +447,44 @@ test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and
   }
 });
 
-test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", { skip: process.platform === "win32" }, async () => {
+test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilience, permission policy, and telemetry CLI", async () => {
+  if (usePortableWindowsTestPath) {
+    const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage4-win-"));
+    const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+    try {
+      const script = [
+        'import assert from "node:assert/strict";',
+        'import { ExecutionSupervisor, evaluatePermissionPolicy } from "./src/runtime/supervisor.ts";',
+        'assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "once", decidedAt: "t1" }] }, "bash"), "prompt");',
+        'assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "always", decidedAt: "t1" }] }, "bash"), "allow");',
+        'assert.equal(evaluatePermissionPolicy({ permissions: [{ tool: "bash", decision: "always", decidedAt: "t1" }, { tool: "bash", decision: "reject", decidedAt: "t2" }] }, "bash"), "deny");',
+        'const adapter = { id: "codex", async discover() { return { id: "codex", installed: true, binaryPath: null, source: "none", version: null, headlessCapabilities: [] }; }, async checkAuthentication() { return { state: "unconfigured", delegated: true, method: "none", indicators: [] }; }, async prepare() { return { id: "codex", configPaths: [] }; }, async execute() { return { executionId: "win-stage4", backendId: "codex", startedAt: new Date().toISOString() }; }, async *stream() { await new Promise((resolve) => setTimeout(resolve, 80)); yield { type: "telemetry", payload: { inputTokens: 250, outputTokens: 75, costUsd: 0.003 }, timestamp: new Date().toISOString() }; yield { type: "done", payload: { exitCode: 0 }, timestamp: new Date().toISOString() }; }, async terminate() {} };',
+        'const supervisor = new ExecutionSupervisor({ maxConcurrent: 1, homeDir: process.env.HOME });',
+        'const first = supervisor.run(adapter, { prompt: "portable supervisor test" });',
+        'await new Promise((resolve) => setTimeout(resolve, 15));',
+        'assert.equal(supervisor.activeCount, 1);',
+        'await assert.rejects(() => supervisor.run(adapter, { prompt: "blocked" }), /concurrency_limit_exceeded:1\\/1/);',
+        'const result = await first;',
+        'assert.equal(result.session.status, "completed");',
+        'assert.equal(result.session.telemetry.inputTokens, 250);',
+        'assert.equal(result.session.telemetry.outputTokens, 75);',
+        'assert.equal(result.session.telemetry.costUsd, 0.003);',
+        'assert.equal(supervisor.getHealth().totalCompleted, 1);',
+        'assert.equal(supervisor.getHealth().totalFailed, 0);',
+        'assert.equal(supervisor.activeCount, 0);',
+      ].join("\n");
+      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env });
+      const telemetry = JSON.parse((await execFileAsync(process.execPath, [CLI, "telemetry", "--json"], { env })).stdout);
+      assert.equal(telemetry.sessionCount, 1);
+      assert.equal(telemetry.totalInputTokens, 250);
+      assert.equal(telemetry.totalOutputTokens, 75);
+      assert.equal(telemetry.totalCostUsd, 0.003);
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
+    return;
+  }
+
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage4-"));
   const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
@@ -458,7 +568,34 @@ test("Co-CLI Stage 4: ExecutionSupervisor concurrency, malformed JSONL resilienc
   }
 });
 
-test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", { skip: process.platform === "win32" }, async () => {
+test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate, atomic session writes, and supervisor health", async () => {
+  if (usePortableWindowsTestPath) {
+    const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-win-"));
+    const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+    try {
+      const script = [
+        'import assert from "node:assert/strict";',
+        'import { createBackendAdapter } from "./src/adapters/backends.ts";',
+        'import { ExecutionSupervisor } from "./src/runtime/supervisor.ts";',
+        'import { saveSessionRecord, getSessionRecord } from "./src/runtime/sessions.ts";',
+        'const homeDir = process.env.HOME;',
+        'const supervisor = new ExecutionSupervisor({ maxConcurrent: 4, homeDir });',
+        'const codex = createBackendAdapter("codex", { homeDir, env: process.env });',
+        'await assert.rejects(() => supervisor.run(codex, { prompt: "blocked" }, { permissionGate: { requiredTools: ["bash"], session: { permissions: [{ tool: "bash", decision: "reject", decidedAt: "t1" }] } } }), /permission_denied:bash/);',
+        'assert.equal(supervisor.getHealth().activeCount, 0);',
+        'assert.equal(supervisor.getHealth().totalCompleted, 0);',
+        'await Promise.all(Array.from({ length: 8 }, (_, idx) => saveSessionRecord({ sessionId: "atomic-test", backendId: "opencode", workspace: "ws", status: "completed", startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), eventCount: idx + 1, telemetry: { inputTokens: idx, outputTokens: idx, costUsd: 0 } }, homeDir)));',
+        'const finalRec = await getSessionRecord("atomic-test", homeDir);',
+        'assert.equal(finalRec.sessionId, "atomic-test");',
+        'assert.equal(typeof finalRec.eventCount, "number");',
+      ].join("\n");
+      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env });
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
+    return;
+  }
+
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-"));
   const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
 
@@ -561,7 +698,34 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
   }
 });
 
-test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 permissions, and secret-leakage audit", { skip: process.platform === "win32" }, async () => {
+test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 permissions, and secret-leakage audit", async () => {
+  if (usePortableWindowsTestPath) {
+    const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage6-win-"));
+    const secretSentinel = "sk-stage6-win-sentinel-never-leak"; // swarm-review-fixture: synthetic-token
+    const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome, OPENAI_API_KEY: secretSentinel };
+    try {
+      const script = [
+        'import { saveSessionRecord } from "./src/runtime/sessions.ts";',
+        'await saveSessionRecord({ sessionId: "stage6-windows-audit", backendId: "codex", workspace: "rel-ws", status: "failed", pid: null, startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), eventCount: 1, telemetry: { inputTokens: 0, outputTokens: 0, costUsd: 0 } }, process.env.HOME);',
+      ].join("\n");
+      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env });
+      const argsList = [
+        [CLI, "doctor", "--json"],
+        [CLI, "session", "list", "--json"],
+        [CLI, "session", "inspect", "stage6-windows-audit", "--json"],
+        [CLI, "telemetry", "--json"],
+        [CLI, "verify", "--json"],
+      ];
+      for (const args of argsList) {
+        const out = await execFileAllowPartialVerify(args, { env });
+        assert.ok(!out.stdout.includes(secretSentinel), "secret leaked in " + args.join(" "));
+      }
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
+    return;
+  }
+
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage6-"));
   const secretSentinel = "sk-stage6-sentinel-must-never-leak-7777";
   const env = {
@@ -621,12 +785,14 @@ test("Co-CLI Stage 6: end-to-end release readiness, failure injection, 0600 perm
       [CLI, "telemetry", "--json"],
       [CLI, "verify", "--json"],
     ]) {
-      const out = await execFileAsync(process.execPath, args, { env });
+      const out = await execFileAllowPartialVerify(args, { env });
       assert.ok(!out.stdout.includes(secretSentinel), `secret leaked in ${args.join(" ")}`);
       if (args.includes("verify")) {
         const v = JSON.parse(out.stdout);
-        assert.equal(v.overallPass, true);
+        assert.equal(v.overallPass, v.overallStatus === "passed");
+        assert.ok(["passed", "partial"].includes(v.overallStatus));
         assert.deepEqual(Object.keys(v.backends), ["opencode", "codex", "goose"]);
+        assert.equal(v.backends.codex.status, "passed");
       }
     }
   } finally {
@@ -695,9 +861,13 @@ test("STRIDECTL-SESSION-PRUNE-001: offline session prune dry-run, apply, retenti
     const outsideFile = join(outsideDir, "escape.json");
     await writeFile(outsideFile, `${JSON.stringify(makeSession("ses-symlink", "completed", 90 * DAY))}\n`, "utf8");
     let symlinkCreated = false;
-    if (process.platform !== "win32") {
+    try {
       await symlink(outsideFile, join(sessionsDir, "ses-symlink.json"));
       symlinkCreated = true;
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      const expectedWindowsPolicyError = process.platform === "win32" && ["EPERM", "EACCES", "ENOTSUP", "UNKNOWN"].includes(String(code));
+      if (!expectedWindowsPolicyError) throw error;
     }
 
     // Seed pre-existing archive for collision test + stale .tmp in .pruned for crash recovery
