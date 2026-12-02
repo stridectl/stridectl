@@ -589,7 +589,7 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
         'assert.equal(finalRec.sessionId, "atomic-test");',
         'assert.equal(typeof finalRec.eventCount, "number");',
       ].join("\n");
-      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env });
+      await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: process.cwd(), env, timeout: 60_000 });
     } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
@@ -692,6 +692,7 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
     await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", stage5Script], {
       cwd: process.cwd(),
       env,
+      timeout: 60_000,
     });
   } finally {
     await rm(tempHome, { recursive: true, force: true });
@@ -1070,10 +1071,9 @@ test("STRIDECTL-STORAGE-001: cross-platform ConversationStore CRUD, SHA-256 inte
       assert.ok(tamperCheck.errors.includes("integrity_digest_mismatch"));
       })().catch((err) => { console.error(err); process.exit(1); });
     `;
-    const tsxBin = join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
-    await execFileAsync(tsxBin, ["-e", script], {
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
       env: { ...process.env, TEST_STORAGE_HOME: tempHome },
-      shell: process.platform === "win32",
+      timeout: 60_000,
     });
   } finally {
     await rm(tempHome, { recursive: true, force: true });
@@ -1141,10 +1141,9 @@ test("STRIDECTL-SESSION-CONTEXT-001: project-isolated SessionContextManager life
         assert.ok((await restartedMgr.getContext("ctx-b1")) !== null);
       })().catch((err) => { console.error(err); process.exit(1); });
     `;
-    const tsxBin = join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
-    await execFileAsync(tsxBin, ["-e", script], {
+    await execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
       env: { ...process.env, TEST_CONTEXT_HOME: tempHome },
-      shell: process.platform === "win32",
+      timeout: 60_000,
     });
   } finally {
     await rm(tempHome, { recursive: true, force: true });

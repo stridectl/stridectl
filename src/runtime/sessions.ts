@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { BackendId } from "../adapters/contract.js";
 
 export type SessionStatus =
@@ -57,20 +57,42 @@ function sessionFilePath(sessionId: string, homeDir = homedir()): string {
   return join(getSessionsDir(homeDir), `${sessionId}.json`);
 }
 
+// Serialize same-process writes to one session path. Windows does not reliably
+// allow concurrent rename-over-existing operations, even when each writer uses
+// a unique temporary file. The queue preserves atomic replacement without a
+// delete-then-rename gap.
+const sessionWriteQueues = new Map<string, Promise<void>>();
+
 export async function saveSessionRecord(
   record: SessionRecord,
   homeDir = homedir()
 ): Promise<string> {
   const dir = getSessionsDir(homeDir);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
   const target = sessionFilePath(record.sessionId, homeDir);
-  const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(record, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
+  const queueKey = resolve(target);
+  const previous = sessionWriteQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const queued = new Promise<void>((resolveQueue) => {
+    release = resolveQueue;
   });
-  await rename(tmp, target);
-  return target;
+  sessionWriteQueues.set(queueKey, queued);
+
+  await previous;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = target + "." + process.pid + "." + randomUUID().slice(0, 8) + ".tmp";
+    await writeFile(tmp, JSON.stringify(record, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await rename(tmp, target);
+    return target;
+  } finally {
+    release();
+    if (sessionWriteQueues.get(queueKey) === queued) {
+      sessionWriteQueues.delete(queueKey);
+    }
+  }
 }
 
 export async function getSessionRecord(
