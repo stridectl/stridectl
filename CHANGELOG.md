@@ -5,9 +5,22 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
 ### Added
-- Contributor & community foundation: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `ROADMAP.md`, `CHANGELOG.md`, `docs/RELEASING.md`, GitHub Issue forms, and PR template.
-- Explicit Implementation Status column in `docs/CO_CLI_ARCHITECTURE.md`.
+- Project-isolated session context management with reconstruction and archival, plus a cross-platform conversation store with atomic writes and SHA-256 integrity checks.
+- Resource-gated quota scheduling, evidence-aware quota rotation, and a durable quota journal.
+- Offline adapter verification controls and the `stridectl verify` command for the M03 adapter workflow.
+- Deterministic offline session summarization, layered content-hash prompt caching, and AES-256-GCM encrypted compaction envelopes.
+- Fail-closed session automation, progressive-evolution evaluation, and ThinkingPrefs resolution.
+- Session pruning with atomic archival and safety checks.
+
+### Improved
+- Session persistence and recovery, Windows path handling, concurrent session writes, and cross-platform CI coverage across Linux, macOS, and Windows on Node 20 and Node 22.
+- Contributor, security, roadmap, architecture, and release-management documentation.
+
+### Fixed
+- Windows quota test path expectations and ESM preload URL handling for paths containing spaces or special characters.
 
 ## [0.3.0] - 2026-11-29
 
