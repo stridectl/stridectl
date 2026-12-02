@@ -1157,6 +1157,19 @@ test("STRIDECTL-QUOTA-ROTATION-001: read-only plan, eligible local claim, outcom
   const stateDir = join(tempHome, "scheduler-state");
   const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
   try {
+    // Keep this CLI contract test independent of the CI host's transient load/memory.
+    const resourceGatePreload = join(tempHome, "resource-gate-test-host.mjs");
+    await writeFile(resourceGatePreload, [
+      'import os from "node:os";',
+      "os.freemem = () => 4 * 1024 * 1024 * 1024;",
+      "os.loadavg = () => [0, 0, 0];",
+      "",
+    ].join("\n"), "utf8");
+    env.NODE_OPTIONS = [
+      process.env.NODE_OPTIONS,
+      `--import=${resourceGatePreload}`,
+    ].filter(Boolean).join(" ");
+
     const now = Date.now();
     const verifiedAt = new Date(now - 60_000).toISOString();
     const observedAt = new Date(now).toISOString();
