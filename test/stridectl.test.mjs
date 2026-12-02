@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -1166,7 +1167,7 @@ test("STRIDECTL-QUOTA-ROTATION-001: read-only plan, eligible local claim, outcom
     ].join("\n"), "utf8");
     env.NODE_OPTIONS = [
       process.env.NODE_OPTIONS,
-      `--import=${resourceGatePreload}`,
+      `--import=${pathToFileURL(resourceGatePreload).href}`,
     ].filter(Boolean).join(" ");
 
     const now = Date.now();
@@ -1403,7 +1404,7 @@ test("quota status returns exit code 1 for blocked resource gates in text and JS
 
     env.NODE_OPTIONS = [
       process.env.NODE_OPTIONS,
-      `--import=${preloadFile}`,
+      `--import=${pathToFileURL(preloadFile).href}`,
     ].filter(Boolean).join(" ");
 
     for (const args of [
