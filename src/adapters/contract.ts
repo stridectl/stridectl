@@ -55,6 +55,8 @@ export interface AIRequest {
   cwd?: string;
   /** Optional execution timeout in milliseconds (bounded cancellation). */
   timeoutMs?: number;
+  /** Optional cooperative cancellation signal for bounded adapter execution. */
+  signal?: AbortSignal;
 }
 
 export interface AIExecution {

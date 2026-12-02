@@ -313,7 +313,9 @@ export function createBackendAdapter(
     },
 
     async execute(request: AIRequest): Promise<AIExecution> {
+      if (request.signal?.aborted) throw new Error("execution_cancelled_before_start");
       const info = await discoverImpl();
+      if (request.signal?.aborted) throw new Error("execution_cancelled_before_start");
       if (!info.installed || !info.binaryPath) {
         throw new Error(`backend_not_installed:${id}`);
       }
@@ -336,8 +338,20 @@ export function createBackendAdapter(
           }
         }, request.timeoutMs);
       }
+      const abortChild = () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            /* already exited */
+          }
+        }
+      };
+      request.signal?.addEventListener("abort", abortChild, { once: true });
+      if (request.signal?.aborted) abortChild();
       child.once("close", () => {
         if (timeoutTimer) clearTimeout(timeoutTimer);
+        request.signal?.removeEventListener("abort", abortChild);
         activeProcesses.delete(executionId);
       });
 
@@ -436,7 +450,7 @@ export function createBackendAdapter(
 
     async terminate(execution: AIExecution): Promise<void> {
       const child = activeProcesses.get(execution.executionId);
-      if (!child || child.killed || child.exitCode !== null) {
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
         activeProcesses.delete(execution.executionId);
         return;
       }
