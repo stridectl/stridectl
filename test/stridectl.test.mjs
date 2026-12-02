@@ -980,3 +980,270 @@ test("STRIDECTL-SESSION-CONTEXT-001: project-isolated SessionContextManager life
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+
+test("STRIDECTL-QUOTA-ROTATION-001: read-only plan, eligible local claim, outcome recording, and cursor recovery", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-quota-cli-"));
+  const stateDir = join(tempHome, "scheduler-state");
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+  try {
+    const now = Date.now();
+    const verifiedAt = new Date(now - 60_000).toISOString();
+    const observedAt = new Date(now).toISOString();
+    const resetAt = new Date(now + 60 * 60 * 1000).toISOString();
+    const evidence = {
+      source: "provider_documentation",
+      reference: "offline CLI fixture documentation",
+      verified_at: verifiedAt,
+    };
+    const policyFile = join(tempHome, "policies.json");
+    const observationFile = join(tempHome, "observations.json");
+    const registryFile = join(tempHome, "registry.json");
+
+    await writeFile(policyFile, JSON.stringify({
+      "cli-pool": {
+        schema_version: 1,
+        pool_id: "cli-pool",
+        quotaWindow: {
+          kind: "rolling",
+          period: { value: 1, unit: "days" },
+          scope: "cli-project",
+          evidence,
+        },
+        hardLimit: {
+          kind: "finite",
+          value: 100,
+          unit: "requests",
+          dimension: "requests-per-day",
+          scope: "cli-project",
+          evidence,
+        },
+        reservePolicy: { kind: "none", evidence },
+        observationMaxAge: { value: 15, unit: "minutes", evidence },
+        unknownQuotaPolicy: "fail_closed",
+        resetSource: {
+          kind: "provider_timestamp",
+          provider: "CliFixtureProvider",
+          field: "reset_at",
+          evidence,
+        },
+      },
+    }, null, 2));
+    const policyMap = JSON.parse(await readFile(policyFile, "utf8"));
+    policyMap["cli-pool-2"] = structuredClone(policyMap["cli-pool"]);
+    policyMap["cli-pool-2"].pool_id = "cli-pool-2";
+    await writeFile(policyFile, JSON.stringify(policyMap, null, 2));
+
+    await writeFile(observationFile, JSON.stringify({
+      "cli-pool": {
+        pool_id: "cli-pool",
+        quota_dimension: "requests-per-day",
+        source: "provider",
+        observed_at: observedAt,
+        remaining: { value: 75, unit: "requests", scope: "cli-project" },
+        limit: { value: 100, unit: "requests", scope: "cli-project" },
+        reset_at: resetAt,
+        reset_source: { provider: "CliFixtureProvider", field: "reset_at" },
+        quality: "valid",
+      },
+    }, null, 2));
+    const observationMap = JSON.parse(await readFile(observationFile, "utf8"));
+    observationMap["cli-pool-2"] = structuredClone(observationMap["cli-pool"]);
+    observationMap["cli-pool-2"].pool_id = "cli-pool-2";
+    await writeFile(observationFile, JSON.stringify(observationMap, null, 2));
+
+    await writeFile(registryFile, JSON.stringify([
+      {
+        pool: "cli-pool",
+        executor: "fixture",
+        cadence: "rate_limit_only",
+        billingGuard: false,
+        limitKnown: true,
+        maxConcurrency: 1,
+      },
+      {
+        pool: "cli-pool-2",
+        executor: "fixture",
+        cadence: "rate_limit_only",
+        billingGuard: false,
+        limitKnown: true,
+        maxConcurrency: 1,
+      },
+    ], null, 2));
+
+    // A strict v1 plan uses file inputs but does not initialize or mutate cursor state.
+    const planResult = await execFileAsync(process.execPath, [
+      CLI, "quota", "plan", "--workloads", "1",
+      "--registry-file", registryFile,
+      "--policy-file", policyFile,
+      "--observation-file", observationFile,
+      "--json",
+    ], { env });
+    const plan = JSON.parse(planResult.stdout);
+    assert.equal(plan.assignments.length, 1);
+    assert.equal(plan.assignments[0].pool, "cli-pool");
+    await assert.rejects(() => stat(stateDir));
+
+    // Recovery explicitly initializes the cursor snapshot.
+    const recovered = await execFileAsync(process.execPath, [
+      CLI, "quota", "recover", "--state-dir", stateDir, "--json",
+    ], { env });
+    assert.equal(JSON.parse(recovered.stdout).cursor.generation, 0);
+    const cursorView = await execFileAsync(process.execPath, [
+      CLI, "quota", "cursor", "--state-dir", stateDir, "--json",
+    ], { env });
+    assert.equal(JSON.parse(cursorView.stdout).cursor.generation, 0);
+    assert.equal(JSON.parse(cursorView.stdout).recoveryRequired, false);
+    const cursorPath = join(stateDir, "cursor.json");
+    const cursorBeforePlan = await readFile(cursorPath, "utf8");
+
+    // A subsequent plan with a manual --last-pool override is still read-only.
+    const secondPlan = await execFileAsync(process.execPath, [
+      CLI, "quota", "plan", "--workloads", "1",
+      "--registry-file", registryFile,
+      "--policy-file", policyFile,
+      "--observation-file", observationFile,
+      "--last-pool", "removed-pool",
+      "--state-dir", stateDir,
+      "--json",
+    ], { env });
+    assert.equal(JSON.parse(secondPlan.stdout).assignments[0].pool, "cli-pool");
+    assert.equal(await readFile(cursorPath, "utf8"), cursorBeforePlan);
+
+    // Finite pools cannot be claimed without current quota evidence.
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [
+        CLI, "quota", "claim", "dispatch-missing-evidence",
+        "--pool", "cli-pool",
+        "--expected-generation", "0",
+        "--policy-file", policyFile,
+        "--state-dir", stateDir,
+        "--billing-allowed",
+        "--executor-available",
+        "--json",
+      ], { env }),
+      (error) => error.code === 1 && String(error.stderr).includes("pool_not_eligible")
+    );
+
+    // Claim explicitly commits the local pool choice; it does not launch an executor.
+    const claim = await execFileAsync(process.execPath, [
+      CLI, "quota", "claim", "dispatch-cli-001",
+      "--pool", "cli-pool",
+      "--expected-generation", "0",
+      "--policy-file", policyFile,
+      "--observation-file", observationFile,
+      "--state-dir", stateDir,
+      "--billing-allowed",
+      "--executor-available",
+      "--json",
+    ], { env });
+    const claimJson = JSON.parse(claim.stdout);
+    assert.equal(claimJson.committed, true);
+    assert.equal(claimJson.idempotent, false);
+    assert.equal(claimJson.cursor.generation, 1);
+    assert.equal(claimJson.cursor.last_pool, "cli-pool");
+
+    // The next read-only plan consumes the journal cursor and starts after cli-pool.
+    const persistedPlan = await execFileAsync(process.execPath, [
+      CLI, "quota", "plan", "--workloads", "1",
+      "--registry-file", registryFile,
+      "--policy-file", policyFile,
+      "--observation-file", observationFile,
+      "--state-dir", stateDir,
+      "--json",
+    ], { env });
+    const persistedPlanJson = JSON.parse(persistedPlan.stdout);
+    assert.equal(persistedPlanJson.assignments[0].pool, "cli-pool-2");
+    assert.equal(persistedPlanJson.cursor.generation, 1);
+    assert.equal(persistedPlanJson.cursor.persistedLastPool, "cli-pool");
+    assert.equal(await readFile(cursorPath, "utf8"), JSON.stringify(claimJson.cursor, null, 2) + "\n");
+
+    const unknownOutcome = await execFileAsync(process.execPath, [
+      CLI, "quota", "outcome", "dispatch-cli-001",
+      "--pool", "cli-pool",
+      "--outcome", "unknown",
+      "--state-dir", stateDir,
+      "--json",
+    ], { env });
+    assert.equal(JSON.parse(unknownOutcome.stdout).currentOutcome, "unknown");
+
+    const confirmedOutcome = await execFileAsync(process.execPath, [
+      CLI, "quota", "outcome", "dispatch-cli-001",
+      "--pool", "cli-pool",
+      "--outcome", "confirmed",
+      "--state-dir", stateDir,
+      "--json",
+    ], { env });
+    assert.equal(JSON.parse(confirmedOutcome.stdout).currentOutcome, "confirmed");
+
+    // A delayed duplicate retry returns the prior claim without advancing generation.
+    const duplicate = await execFileAsync(process.execPath, [
+      CLI, "quota", "claim", "dispatch-cli-001",
+      "--pool", "cli-pool",
+      "--expected-generation", "0",
+      "--policy-file", policyFile,
+      "--observation-file", observationFile,
+      "--state-dir", stateDir,
+      "--billing-allowed",
+      "--executor-available",
+      "--json",
+    ], { env });
+    assert.equal(JSON.parse(duplicate.stdout).idempotent, true);
+    assert.equal(JSON.parse(duplicate.stdout).cursor.generation, 1);
+
+    const finalRecovery = await execFileAsync(process.execPath, [
+      CLI, "quota", "recover", "--state-dir", stateDir, "--json",
+    ], { env });
+    const finalState = JSON.parse(finalRecovery.stdout);
+    assert.equal(finalState.cursor.generation, 1);
+    assert.equal(finalState.dispatchOutcomes["dispatch-cli-001"], "confirmed");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+
+test("quota status returns exit code 1 for blocked resource gates in text and JSON modes", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "stridectl-quota-status-gate-"));
+  const preloadFile = join(tempHome, "force-low-memory.mjs");
+  const env = {
+    ...process.env,
+    HOME: tempHome,
+    USERPROFILE: tempHome,
+  };
+  try {
+    await writeFile(preloadFile, [
+      'import os from "node:os";',
+      "os.freemem = () => 512 * 1024 * 1024;",
+      "os.loadavg = () => [0, 0, 0];",
+      "",
+    ].join("\n"), "utf8");
+
+    env.NODE_OPTIONS = [
+      process.env.NODE_OPTIONS,
+      `--import=${preloadFile}`,
+    ].filter(Boolean).join(" ");
+
+    for (const args of [
+      [CLI, "quota", "status"],
+      [CLI, "quota", "status", "--json"],
+    ]) {
+      await assert.rejects(
+        () => execFileAsync(process.execPath, args, { env }),
+        (error) => {
+          assert.equal(error.code, 1);
+          if (args.includes("--json")) {
+            const output = JSON.parse(error.stdout);
+            assert.equal(output.gate.allowed, false);
+            assert.equal(output.gate.reason, "resource_gate_low_memory");
+          } else {
+            assert.match(error.stdout, /DEFERRED \(resource_gate_low_memory\)/);
+          }
+          return true;
+        }
+      );
+    }
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});

@@ -1,12 +1,21 @@
 import React, { useEffect, useState } from "react";
 import { Command } from "commander";
+import { resolve as resolvePath } from "node:path";
+import { readFile } from "node:fs/promises";
 import { Box, Text, render } from "ink";
 import { ConfirmInput, PasswordInput } from "@inkjs/ui";
 import { createOpencodeClient } from "@opencode-ai/sdk";
 import { compileAllProfiles } from "./adapters/opencode.js";
 import { runBackendDoctor } from "./adapters/backends.js";
 import { verifyAllAdapters } from "./adapters/verify.js";
-import { planQuotaFanout, type CostTier } from "./runtime/quota-scheduler.js";
+import { planQuotaFanout, type PoolPolicy } from "./runtime/quota-scheduler.js";
+import {
+  claimQuotaDispatch,
+  recordQuotaDispatchOutcome,
+  recoverQuotaSchedulerCursor,
+  inspectQuotaSchedulerCursor,
+  QuotaJournalError,
+} from "./runtime/quota-journal.js";
 import type { BackendDoctorEntry } from "./adapters/contract.js";
 import { discoverEnvironment, type DiscoveryReport } from "./runtime/discover.js";
 import {
@@ -642,56 +651,297 @@ program
     if (!report.overallPass) process.exitCode = 1;
   });
 
+async function readQuotaJsonRecord(filePath: string, label: string): Promise<Record<string, unknown>> {
+  const resolvedPath = resolvePath(filePath);
+  const parsed: unknown = JSON.parse(await readFile(resolvedPath, "utf8"));
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    Array.isArray(parsed) ||
+    (Object.getPrototypeOf(parsed) !== Object.prototype && Object.getPrototypeOf(parsed) !== null)
+  ) {
+    throw new Error(`${label} must contain a JSON object keyed by pool ID`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function readQuotaRegistry(filePath: string): Promise<readonly PoolPolicy[]> {
+  const resolvedPath = resolvePath(filePath);
+  const parsed: unknown = JSON.parse(await readFile(resolvedPath, "utf8"));
+  if (!Array.isArray(parsed)) {
+    throw new Error("registry file must contain a JSON array of pool policies");
+  }
+  return parsed as readonly PoolPolicy[];
+}
+
+interface QuotaPlanFileOptions {
+  registryFile?: string;
+  policyFile?: string;
+  observationFile?: string;
+  cooldownFile?: string;
+}
+
+async function loadQuotaPlanFiles(opts: QuotaPlanFileOptions) {
+  if ((opts.observationFile || opts.cooldownFile) && !opts.policyFile) {
+    throw new Error("--observation-file and --cooldown-file require --policy-file");
+  }
+  return {
+    ...(opts.registryFile ? { policies: await readQuotaRegistry(opts.registryFile) } : {}),
+    ...(opts.policyFile ? { quotaPolicies: await readQuotaJsonRecord(opts.policyFile, "policy file") } : {}),
+    ...(opts.observationFile ? { quotaObservations: await readQuotaJsonRecord(opts.observationFile, "observation file") } : {}),
+    ...(opts.cooldownFile ? { cooldownStates: await readQuotaJsonRecord(opts.cooldownFile, "cooldown file") as Record<string, string | null> } : {}),
+  };
+}
+
+function reportQuotaCommandError(error: unknown, operation: string): void {
+  if (error instanceof QuotaJournalError) {
+    console.error(JSON.stringify({
+      operation,
+      error: { code: error.code, message: error.message, details: error.details },
+    }, null, 2));
+  } else {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(JSON.stringify({ operation, error: { code: "operation_failed", message } }, null, 2));
+  }
+  process.exitCode = 1;
+}
+
 const quotaCmd = program
   .command("quota")
-  .description("Read-only quota-aware scheduling status and fan-out planning (no execution)");
+  .description("Read-only quota planning plus explicit local claim-journal operations");
 
 quotaCmd
   .command("status")
-  .description("Show pool eligibility decisions and host resource gate status")
+  .description("Show pool eligibility decisions and host resource gate status (read-only)")
+  .option("--registry-file <path>", "Optional pool registry JSON array")
+  .option("--policy-file <path>", "Strict v1 per-pool policy JSON object")
+  .option("--observation-file <path>", "Strict v1 quota observations JSON object")
+  .option("--cooldown-file <path>", "Preloaded cooldown deadlines JSON object")
   .option("--json", "Output machine-readable JSON")
   .option("--allow-billing-guarded", "Include pools explicitly flagged billingGuard: true")
-  .action((opts: { json?: boolean; allowBillingGuarded?: boolean }) => {
-    const plan = planQuotaFanout([], {
-      billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
-    });
-    if (opts.json) {
-      console.log(JSON.stringify({ gate: plan.gate, decisions: plan.decisions, escalation: plan.escalation }, null, 2));
-      return;
-    }
-    console.log(`Resource gate: ${plan.gate.allowed ? "ALLOWED" : `DEFERRED (${plan.gate.reason})`}`);
-    for (const d of plan.decisions) {
-      console.log(`  • ${d.pool} (${d.executor}): ${d.admitted ? d.verdict : `excluded:${d.verdict}`}`);
+  .action(async (opts: QuotaPlanFileOptions & { json?: boolean; allowBillingGuarded?: boolean }) => {
+    try {
+      const fileOptions = await loadQuotaPlanFiles(opts);
+      const plan = planQuotaFanout([], {
+        ...fileOptions,
+        billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
+      });
+      if (opts.json) {
+        console.log(JSON.stringify({
+          gate: plan.gate,
+          decisions: plan.decisions,
+          configurationErrors: plan.configurationErrors ?? [],
+          escalation: plan.escalation,
+        }, null, 2));
+      } else {
+        console.log(`Resource gate: ${plan.gate.allowed ? "ALLOWED" : `DEFERRED (${plan.gate.reason})`}`);
+        for (const d of plan.decisions) {
+          console.log(`  • ${d.pool} (${d.executor}): ${d.admitted ? d.verdict : `excluded:${d.verdict}`}`);
+        }
+        if (plan.configurationErrors?.length) {
+          for (const error of plan.configurationErrors) console.error(`  ! ${error}`);
+        }
+      }
+      // Text and JSON modes share the same machine-readable failure semantics.
+      if (!plan.gate.allowed || (plan.configurationErrors?.length ?? 0) > 0) {
+        process.exitCode = 1;
+      }
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_status");
     }
   });
 
 quotaCmd
   .command("plan")
-  .description("Compute a deterministic read-only quota fan-out plan (no process spawning)")
+  .description("Compute a deterministic read-only quota fan-out plan (never advances the persistent cursor)")
   .option("--workloads <count>", "Number of read-only workloads to plan", "1")
   .option("--allow-mutating", "Allow mutating workloads")
   .option("--allow-billing-guarded", "Include pools explicitly flagged billingGuard: true")
-  .option("--max-tier <tier>", "Maximum cost tier (local|daily|weekly|monthly)")
+  .option("--last-pool <pool>", "Manual planning override; starts rotation after this pool")
+  .option("--registry-file <path>", "Optional pool registry JSON array")
+  .option("--policy-file <path>", "Strict v1 per-pool policy JSON object")
+  .option("--observation-file <path>", "Strict v1 quota observations JSON object")
+  .option("--cooldown-file <path>", "Preloaded cooldown deadlines JSON object")
+  .option("--state-dir <path>", "Read the persistent cursor from this scheduler state directory (read-only)")
   .option("--json", "Output machine-readable JSON")
-  .action((opts: { workloads: string; allowMutating?: boolean; allowBillingGuarded?: boolean; maxTier?: string; json?: boolean }) => {
-    const count = Math.max(0, Number.parseInt(opts.workloads, 10) || 0);
-    const maxCostTier = opts.maxTier as CostTier | undefined;
-    const workloads = Array.from({ length: count }, (_, i) => ({
-      id: `workload-${i + 1}`,
-      readOnly: !opts.allowMutating,
-      ...(maxCostTier ? { maxCostTier } : {}),
-    }));
-    const plan = planQuotaFanout(workloads, {
-      allowMutating: Boolean(opts.allowMutating),
-      billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
-    });
-    if (opts.json) {
-      console.log(JSON.stringify(plan, null, 2));
-      return;
+  .action(async (opts: {
+    workloads: string;
+    allowMutating?: boolean;
+    allowBillingGuarded?: boolean;
+    lastPool?: string;
+    stateDir?: string;
+    json?: boolean;
+  } & QuotaPlanFileOptions) => {
+    try {
+      const cursorInspection = await inspectQuotaSchedulerCursor({
+        ...(opts.stateDir ? { stateDir: resolvePath(opts.stateDir) } : {}),
+      });
+      const selectedLastPool = opts.lastPool ?? cursorInspection.cursor.last_pool;
+      const countValue = Number(opts.workloads);
+      if (!Number.isSafeInteger(countValue) || countValue < 0) {
+        throw new Error("--workloads must be a non-negative safe integer");
+      }
+      const count = countValue;
+      const workloads = Array.from({ length: count }, (_, i) => ({
+        id: `workload-${i + 1}`,
+        readOnly: !opts.allowMutating,
+      }));
+      const fileOptions = await loadQuotaPlanFiles(opts);
+      const plan = planQuotaFanout(workloads, {
+        ...fileOptions,
+        allowMutating: Boolean(opts.allowMutating),
+        billingGuard: { enabled: true, allowGuardedPools: Boolean(opts.allowBillingGuarded) },
+        lastPool: selectedLastPool,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify({
+          ...plan,
+          cursor: {
+            generation: cursorInspection.cursor.generation,
+            persistedLastPool: cursorInspection.cursor.last_pool,
+            selectedLastPool,
+            manualOverride: opts.lastPool ?? null,
+            recoveryRequired: cursorInspection.recoveryRequired,
+          },
+        }, null, 2));
+      } else {
+        console.log(`Planned ${plan.assignments.length}/${count} workloads (deferred=${plan.deferred.length}, escalation=${plan.escalation})`);
+        console.log(`Cursor generation=${cursorInspection.cursor.generation} lastPool=${cursorInspection.cursor.last_pool ?? "none"} manualOverride=${opts.lastPool ?? "none"}`);
+        for (const a of plan.assignments) {
+          console.log(`  • ${a.workloadId} -> ${a.pool} (${a.executor}, ${a.verdict})`);
+        }
+        for (const error of plan.configurationErrors ?? []) console.error(`  ! ${error}`);
+      }
+      if (!plan.gate.allowed || plan.configurationErrors?.length) process.exitCode = 1;
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_plan");
     }
-    console.log(`Planned ${plan.assignments.length}/${count} workloads (deferred=${plan.deferred.length}, escalation=${plan.escalation})`);
-    for (const a of plan.assignments) {
-      console.log(`  • ${a.workloadId} -> ${a.pool} (${a.executor}, ${a.verdict})`);
+  });
+
+quotaCmd
+  .command("cursor")
+  .description("Inspect the authoritative quota cursor without creating or repairing state")
+  .option("--state-dir <path>", "Scheduler state directory")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { stateDir?: string; json?: boolean }) => {
+    try {
+      const result = await inspectQuotaSchedulerCursor({
+        ...(opts.stateDir ? { stateDir: resolvePath(opts.stateDir) } : {}),
+      });
+      if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(`Cursor generation=${result.cursor.generation} lastPool=${result.cursor.last_pool ?? "none"} recoveryRequired=${result.recoveryRequired}`);
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_cursor");
+    }
+  });
+
+quotaCmd
+  .command("recover")
+  .description("Recover the cursor snapshot from the authoritative journal (writes local state)")
+  .option("--state-dir <path>", "Explicit scheduler state directory")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (opts: { stateDir?: string; json?: boolean }) => {
+    try {
+      const result = await recoverQuotaSchedulerCursor({
+        ...(opts.stateDir ? { stateDir: resolvePath(opts.stateDir) } : {}),
+      });
+      if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(`Cursor generation=${result.cursor.generation} lastPool=${result.cursor.last_pool ?? "none"} recovered=${result.recovered}`);
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_recover");
+    }
+  });
+
+quotaCmd
+  .command("claim <dispatch-id>")
+  .description("Commit an eligible local scheduler claim; does not execute a backend/provider")
+  .requiredOption("--pool <pool>", "Pool selected for this dispatch")
+  .requiredOption("--expected-generation <generation>", "Cursor generation observed by the planner")
+  .requiredOption("--policy-file <path>", "Strict v1 policy map JSON")
+  .option("--observation-file <path>", "Strict v1 observation map JSON (required for finite pools)")
+  .option("--cooldown-file <path>", "Preloaded cooldown deadlines JSON object")
+  .option("--state-dir <path>", "Scheduler state directory")
+  .requiredOption("--billing-allowed", "Explicitly confirm the caller's billing safety gate passed")
+  .requiredOption("--executor-available", "Explicitly confirm the pool executor is available")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (dispatchId: string, opts: {
+    pool: string;
+    expectedGeneration: string;
+    policyFile: string;
+    observationFile?: string;
+    cooldownFile?: string;
+    stateDir?: string;
+    billingAllowed?: boolean;
+    executorAvailable?: boolean;
+    json?: boolean;
+  }) => {
+    try {
+      const policyMap = await readQuotaJsonRecord(opts.policyFile, "policy file");
+      const observationMap = opts.observationFile
+        ? await readQuotaJsonRecord(opts.observationFile, "observation file")
+        : {};
+      const cooldownMap = opts.cooldownFile
+        ? await readQuotaJsonRecord(opts.cooldownFile, "cooldown file")
+        : {};
+      if ((opts.billingAllowed !== true) || (opts.executorAvailable !== true)) {
+        throw new Error("Both --billing-allowed and --executor-available are required");
+      }
+      if (!/^(0|[1-9][0-9]*)$/.test(opts.expectedGeneration)) {
+        throw new Error("--expected-generation must be a non-negative integer");
+      }
+      const expectedGeneration = Number(opts.expectedGeneration);
+      const nowMs = Date.now();
+      const result = await claimQuotaDispatch({
+        dispatchId,
+        poolId: opts.pool,
+        expectedGeneration,
+        ...(opts.stateDir ? { stateDir: resolvePath(opts.stateDir) } : {}),
+        quotaPolicy: Object.prototype.hasOwnProperty.call(policyMap, opts.pool)
+          ? policyMap[opts.pool]
+          : null,
+        quotaObservation: Object.prototype.hasOwnProperty.call(observationMap, opts.pool)
+          ? observationMap[opts.pool]
+          : null,
+        eligibilityContext: {
+          nowMs,
+          billingAllowed: true,
+          executorAvailable: true,
+          cooldownUntil: Object.prototype.hasOwnProperty.call(cooldownMap, opts.pool)
+            ? cooldownMap[opts.pool] as string | null
+            : null,
+        },
+      });
+      if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(`Claim ${result.idempotent ? "already committed" : "committed"}: dispatch=${dispatchId} pool=${opts.pool} generation=${result.cursor.generation}`);
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_claim");
+    }
+  });
+
+quotaCmd
+  .command("outcome <dispatch-id>")
+  .description("Record executor confirmation, failure, or unknown result; does not advance the cursor")
+  .requiredOption("--pool <pool>", "Pool associated with the committed claim")
+  .requiredOption("--outcome <status>", "confirmed, failed, or unknown")
+  .option("--state-dir <path>", "Scheduler state directory")
+  .option("--json", "Output machine-readable JSON")
+  .action(async (dispatchId: string, opts: {
+    pool: string;
+    outcome: string;
+    stateDir?: string;
+    json?: boolean;
+  }) => {
+    try {
+      const result = await recordQuotaDispatchOutcome({
+        dispatchId,
+        poolId: opts.pool,
+        outcome: opts.outcome as "confirmed" | "failed" | "unknown",
+        ...(opts.stateDir ? { stateDir: resolvePath(opts.stateDir) } : {}),
+      });
+      if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(`Dispatch outcome ${result.idempotent ? "already recorded" : "recorded"}: ${dispatchId}=${result.currentOutcome}`);
+    } catch (error) {
+      reportQuotaCommandError(error, "quota_outcome");
     }
   });
 

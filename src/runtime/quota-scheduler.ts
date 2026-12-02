@@ -6,24 +6,16 @@
  * are injectable for deterministic offline evaluation across Linux, macOS, and Windows.
  */
 import os from "node:os";
+import {
+  evaluateQuotaEligibility,
+  validateQuotaPolicy,
+} from "./quota-policy.js";
 
 export type PoolCadence = "5h" | "daily" | "weekly" | "monthly" | "rate_limit_only";
-export type CostTier = "local" | "daily" | "weekly" | "monthly";
-
-const COST_TIER_RANK: Record<CostTier, number> = {
-  local: 0,
-  daily: 1,
-  weekly: 2,
-  monthly: 3,
-};
-
 export interface PoolPolicy {
   pool: string;
   executor: string;
-  costTier: CostTier;
   cadence: PoolCadence;
-  cap5h: number | null;
-  softBudget5h?: number | null;
   billingGuard: boolean;
   limitKnown: boolean;
   dailyLimit?: number | null;
@@ -54,7 +46,6 @@ export interface WorkloadSpec {
   id: string;
   readOnly: boolean;
   requiredCapabilities?: string[];
-  maxCostTier?: CostTier;
 }
 
 export interface ResourceGateConfig {
@@ -81,34 +72,14 @@ export interface ResourceGateResult {
 }
 
 export type PacingVerdict =
-  | "boost"
   | "normal"
   | "rate_limit_only"
-  | "throttled"
   | "cooldown"
   | "exhausted";
 
 export interface PoolPacing {
   verdict: PacingVerdict;
   reason: string;
-  nextEligibleAt: string | null;
-}
-
-export interface FiveHourCapResult {
-  reached: boolean;
-  reason: string | null;
-  nextEligibleAt: string | null;
-}
-
-export interface FiveHourPacingResult {
-  advisory: boolean;
-  suggestedDelayMs: number;
-  nextEligibleAt: string | null;
-}
-
-export interface MonthlyBudgetResult {
-  exhausted: boolean;
-  reason: string | null;
   nextEligibleAt: string | null;
 }
 
@@ -126,6 +97,17 @@ export interface SchedulerOptions {
   maxConcurrencyPerPool?: number;
   allowMutating?: boolean;
   requireObservations?: boolean;
+  /**
+   * Supplying quotaPolicies enables strict v1 eligibility for the entire
+   * candidate registry. Every pool must have a matching schema_version: 1
+   * policy; missing or invalid policies fail closed.
+   */
+  quotaPolicies?: Readonly<Record<string, unknown>>;
+  /** Preloaded, in-memory v1 observations keyed by stable pool ID. */
+  quotaObservations?: Readonly<Record<string, unknown>>;
+  /** Preloaded cooldown deadlines keyed by pool ID; strict mode never reads legacy observations. */
+  cooldownStates?: Readonly<Record<string, string | null>>;
+  lastPool?: string | null;
 }
 
 export interface PoolDecision {
@@ -140,7 +122,6 @@ export interface PoolDecision {
     resetAt: string | null;
     callsIn5hWindow: number;
     nextEligibleAt: string | null;
-    suggestedDelayMs?: number;
   };
 }
 
@@ -160,6 +141,9 @@ export interface SchedulerPlan {
   assignments: Assignment[];
   deferred: Array<{ workloadId: string; reason: string; nextEligibleAt: string | null }>;
   escalation: "none";
+  lastPool: string | null;
+  /** Present only when the scheduler rejected malformed configuration. */
+  configurationErrors?: string[];
 }
 
 export interface PoolCooldownState {
@@ -176,19 +160,19 @@ const BASE_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 8 * 60_000;
 
 export const DEFAULT_FREE_POOL_REGISTRY: readonly PoolPolicy[] = Object.freeze([
-  { pool: "opencode-console-nvidia", executor: "opencode", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "opencode-console-openrouter", executor: "opencode", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "opencode-console-google", executor: "opencode", costTier: "daily", cadence: "daily", cap5h: null, dailyLimit: 100, quotaWindow: "day", billingGuard: false, limitKnown: true },
-  { pool: "opencode-console-groq", executor: "opencode", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "opencode-vercel-ai-gateway", executor: "opencode", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "opencode-tidepool-free", executor: "opencode", costTier: "monthly", cadence: "monthly", cap5h: null, quotaWindow: "month", billingGuard: false, limitKnown: true },
-  { pool: "cloudflare-workers-ai", executor: "cloudflare", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "vercel-ai-gateway", executor: "vercel", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "cline-free", executor: "cline", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "mistral-vibe", executor: "vibe", costTier: "monthly", cadence: "monthly", cap5h: null, quotaWindow: "month", billingGuard: false, limitKnown: true },
-  { pool: "nous-hermes-free", executor: "hermes", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "kilo-gateway", executor: "kilo", costTier: "daily", cadence: "rate_limit_only", cap5h: null, billingGuard: false, limitKnown: false },
-  { pool: "gemini-api-key", executor: "gemini-api", costTier: "daily", cadence: "daily", cap5h: null, dailyLimit: 50, quotaWindow: "day", resetTimeZone: "America/Los_Angeles", billingGuard: false, limitKnown: true },
+  { pool: "opencode-console-nvidia", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "opencode-console-openrouter", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "opencode-console-google", executor: "opencode", cadence: "daily", dailyLimit: 100, quotaWindow: "day", billingGuard: false, limitKnown: true },
+  { pool: "opencode-console-groq", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "opencode-vercel-ai-gateway", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "opencode-tidepool-free", executor: "opencode", cadence: "monthly", quotaWindow: "month", billingGuard: false, limitKnown: true },
+  { pool: "cloudflare-workers-ai", executor: "cloudflare", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "vercel-ai-gateway", executor: "vercel", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "cline-free", executor: "cline", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "mistral-vibe", executor: "vibe", cadence: "monthly", quotaWindow: "month", billingGuard: false, limitKnown: true },
+  { pool: "nous-hermes-free", executor: "hermes", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "kilo-gateway", executor: "kilo", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "gemini-api-key", executor: "gemini-api", cadence: "daily", dailyLimit: 50, quotaWindow: "day", resetTimeZone: "America/Los_Angeles", billingGuard: false, limitKnown: true },
 ]);
 
 export const DEFAULT_RESOURCE_GATE_CONFIG: ResourceGateConfig = Object.freeze({
@@ -329,66 +313,6 @@ export function resolveNextResetAt(
   return new Date(approxUtc - offsetMs).toISOString();
 }
 
-export function evaluateFiveHourCap(
-  policy: PoolPolicy,
-  obs: PoolObservation | null,
-  nowMs: number
-): FiveHourCapResult {
-  if (policy.cap5h === null || !obs) {
-    return { reached: false, reason: null, nextEligibleAt: null };
-  }
-  if (obs.callsIn5hWindow >= policy.cap5h) {
-    const nextMs = obs.oldestCallAtMs ? obs.oldestCallAtMs + FIVE_HOURS_MS : nowMs + FIVE_HOURS_MS;
-    return {
-      reached: true,
-      reason: "five_hour_cap_reached",
-      nextEligibleAt: new Date(nextMs).toISOString(),
-    };
-  }
-  return { reached: false, reason: null, nextEligibleAt: null };
-}
-
-export function evaluateFiveHourPacing(
-  policy: PoolPolicy,
-  obs: PoolObservation | null,
-  nowMs: number
-): FiveHourPacingResult {
-  if (policy.cap5h !== null || !obs || obs.callsIn5hWindow <= 0) {
-    return { advisory: false, suggestedDelayMs: 0, nextEligibleAt: null };
-  }
-  const softBudget = policy.softBudget5h ?? 8;
-  if (obs.callsIn5hWindow >= softBudget) {
-    const oldest = obs.oldestCallAtMs ?? nowMs;
-    const remainingWindowMs = Math.max(1000, oldest + FIVE_HOURS_MS - nowMs);
-    const suggestedDelayMs = Math.min(60_000, Math.ceil(remainingWindowMs / Math.max(1, softBudget)));
-    return {
-      advisory: true,
-      suggestedDelayMs,
-      nextEligibleAt: new Date(nowMs + suggestedDelayMs).toISOString(),
-    };
-  }
-  return { advisory: false, suggestedDelayMs: 0, nextEligibleAt: null };
-}
-
-export function evaluateMonthlyDailyBudget(
-  policy: PoolPolicy,
-  obs: PoolObservation | null,
-  nowMs: number
-): MonthlyBudgetResult {
-  if (policy.cadence !== "monthly" || !obs || obs.remainingPct === null) {
-    return { exhausted: false, reason: null, nextEligibleAt: null };
-  }
-  if (obs.remainingPct <= 5) {
-    const resetAt = obs.resetAt ?? resolveNextResetAt("monthly", nowMs, policy.resetTimeZone);
-    return {
-      exhausted: true,
-      reason: "monthly_reserve_exhausted",
-      nextEligibleAt: resetAt,
-    };
-  }
-  return { exhausted: false, reason: null, nextEligibleAt: null };
-}
-
 export function evaluatePoolPacing(
   policy: PoolPolicy,
   obs: PoolObservation | null,
@@ -401,64 +325,172 @@ export function evaluatePoolPacing(
     }
   }
 
-  if (policy.cadence === "rate_limit_only") {
-    return { verdict: "rate_limit_only", reason: "rate_limit_only", nextEligibleAt: null };
-  }
-
   const rawResetMs = obs?.resetAt ? Date.parse(obs.resetAt) : NaN;
   const resetPassed = Number.isFinite(rawResetMs) && rawResetMs <= nowMs;
-  const effectiveRemaining = resetPassed ? 100 : (obs?.remainingPct ?? null);
-  const effectiveResetAt =
-    !resetPassed && obs?.resetAt
-      ? obs.resetAt
-      : resolveNextResetAt(policy.cadence, nowMs, policy.resetTimeZone);
-
-  if (effectiveRemaining !== null && effectiveRemaining <= 0) {
-    return { verdict: "exhausted", reason: "quota_exhausted", nextEligibleAt: effectiveResetAt };
+  const remaining = resetPassed ? 100 : (obs?.remainingPct ?? null);
+  if (remaining !== null && remaining <= 0) {
+    const nextEligibleAt = !resetPassed
+      ? (obs?.resetAt ?? resolveNextResetAt(policy.cadence, nowMs, policy.resetTimeZone))
+      : null;
+    return { verdict: "exhausted", reason: "quota_exhausted", nextEligibleAt };
   }
 
-  const monthly = evaluateMonthlyDailyBudget(policy, resetPassed ? null : obs, nowMs);
-  if (monthly.exhausted) {
-    return { verdict: "exhausted", reason: monthly.reason!, nextEligibleAt: monthly.nextEligibleAt };
+  return {
+    verdict: policy.cadence === "rate_limit_only" ? "rate_limit_only" : "normal",
+    reason: "provider_quota_available",
+    nextEligibleAt: null,
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function schedulerConfigurationErrors(opts: SchedulerOptions, policies: unknown): string[] {
+  const errors: string[] = [];
+  if (!Array.isArray(policies)) {
+    errors.push("policies_must_be_array");
+    return errors;
   }
 
-  if (effectiveRemaining !== null && effectiveResetAt) {
-    const resetMs = Date.parse(effectiveResetAt);
-    const windowMs =
-      policy.cadence === "5h"
-        ? FIVE_HOURS_MS
-        : policy.cadence === "daily"
-          ? ONE_DAY_MS
-          : policy.cadence === "weekly"
-            ? 7 * ONE_DAY_MS
-            : 30 * ONE_DAY_MS;
-    const timeRemainingMs = Math.max(0, resetMs - nowMs);
-    const timeRemainingRatio = timeRemainingMs / windowMs;
-    if (timeRemainingRatio <= 0.2 && effectiveRemaining >= 30) {
-      return { verdict: "boost", reason: "boost_near_reset", nextEligibleAt: null };
+  const seen = new Set<string>();
+  for (const [index, candidate] of policies.entries()) {
+    if (!isPlainRecord(candidate) || typeof candidate.pool !== "string" || candidate.pool.trim() === "") {
+      errors.push(`policy_registry_entry_invalid:${index}`);
+      continue;
+    }
+    if (seen.has(candidate.pool)) errors.push(`duplicate_registry_pool_id:${candidate.pool}`);
+    seen.add(candidate.pool);
+
+    // These fields are part of the registry contract, not optional defaults.
+    // In particular, an absent billingGuard must never mean "unguarded".
+    if (typeof candidate.executor !== "string" || candidate.executor.trim() === "") {
+      errors.push(`pool_executor_invalid:${candidate.pool}`);
+    }
+    if (!["5h", "daily", "weekly", "monthly", "rate_limit_only"].includes(candidate.cadence as string)) {
+      errors.push(`pool_cadence_invalid:${candidate.pool}`);
+    }
+    if (typeof candidate.billingGuard !== "boolean") {
+      errors.push(`pool_billing_guard_invalid:${candidate.pool}`);
+    }
+    if (typeof candidate.limitKnown !== "boolean") {
+      errors.push(`pool_limit_known_invalid:${candidate.pool}`);
+    }
+    if (candidate.maxConcurrency !== undefined &&
+      (typeof candidate.maxConcurrency !== "number" ||
+        !Number.isFinite(candidate.maxConcurrency) ||
+        !Number.isInteger(candidate.maxConcurrency) ||
+        candidate.maxConcurrency < 1)) {
+      errors.push(`pool_max_concurrency_invalid:${candidate.pool}`);
     }
   }
 
-  return { verdict: "normal", reason: "within_budget", nextEligibleAt: null };
+  if (opts.maxParallel !== undefined &&
+    (!Number.isFinite(opts.maxParallel) || !Number.isInteger(opts.maxParallel) || opts.maxParallel < 0)) {
+    errors.push("max_parallel_invalid");
+  }
+  if (opts.maxConcurrencyPerPool !== undefined &&
+    (!Number.isFinite(opts.maxConcurrencyPerPool) ||
+      !Number.isInteger(opts.maxConcurrencyPerPool) ||
+      opts.maxConcurrencyPerPool < 1)) {
+    errors.push("max_concurrency_per_pool_invalid");
+  }
+  if (opts.activeLeases !== undefined &&
+    (!Number.isFinite(opts.activeLeases) || !Number.isInteger(opts.activeLeases) || opts.activeLeases < 0)) {
+    errors.push("active_leases_invalid");
+  }
+  if (opts.quotaPolicies !== undefined && !isPlainRecord(opts.quotaPolicies)) {
+    errors.push("quota_policies_must_be_record");
+  }
+  if (opts.quotaObservations !== undefined && !isPlainRecord(opts.quotaObservations)) {
+    errors.push("quota_observations_must_be_record");
+  }
+  if (opts.cooldownStates !== undefined) {
+    if (!isPlainRecord(opts.cooldownStates)) {
+      errors.push("cooldown_states_must_be_record");
+    } else {
+      for (const [pool, deadline] of Object.entries(opts.cooldownStates)) {
+        if (deadline !== null && !isIsoTimestamp(deadline)) {
+          errors.push(`cooldown_state_invalid:${pool}`);
+        }
+      }
+    }
+  }
+  return [...new Set(errors)];
 }
 
-const VERDICT_PRIORITY: Record<string, number> = {
-  boost: 0,
-  normal: 1,
-  rate_limit_only: 2,
-  throttled: 3,
-  cooldown: 4,
-  exhausted: 5,
-};
+function invalidConfigurationPlan(
+  workloads: readonly WorkloadSpec[],
+  policies: readonly PoolPolicy[],
+  telemetry: HostTelemetry,
+  errors: string[],
+  nowMs: number
+): SchedulerPlan {
+  const gate: ResourceGateResult = {
+    allowed: false,
+    reason: "scheduler_configuration_invalid",
+    retryAfterMs: 0,
+    notes: errors,
+    telemetry,
+    config: DEFAULT_RESOURCE_GATE_CONFIG,
+  };
+  return {
+    nowMs: new Date(Number.isFinite(nowMs) ? nowMs : 0).toISOString(),
+    gate,
+    parallel: 0,
+    decisions: policies.filter((policy) => policy && typeof policy.pool === "string").map((policy) => ({
+      pool: policy.pool,
+      executor: typeof policy.executor === "string" ? policy.executor : "",
+      verdict: "scheduler_configuration_invalid",
+      admitted: false,
+      reasons: ["scheduler_configuration_invalid"],
+      notes: errors,
+      evidence: { remainingPct: null, resetAt: null, callsIn5hWindow: 0, nextEligibleAt: null },
+    })),
+    assignments: [],
+    deferred: workloads.map((workload) => ({
+      workloadId: workload?.id ?? "unknown",
+      reason: "scheduler_configuration_invalid",
+      nextEligibleAt: null,
+    })),
+    escalation: "none",
+    lastPool: null,
+    configurationErrors: errors,
+  };
+}
 
 export function planQuotaFanout(
   workloads: readonly WorkloadSpec[],
   opts: SchedulerOptions = {}
 ): SchedulerPlan {
   const nowMs = opts.nowMs ?? Date.now();
-  const policies = opts.policies ?? DEFAULT_FREE_POOL_REGISTRY;
-  const activeLeases = opts.activeLeases ?? 0;
+  const policiesInput: unknown = opts.policies === undefined
+    ? DEFAULT_FREE_POOL_REGISTRY
+    : opts.policies;
+  const policies = Array.isArray(policiesInput) ? policiesInput as readonly PoolPolicy[] : [];
   const telemetry = opts.hostTelemetry ?? gatherHostTelemetry();
+  const configurationErrors = schedulerConfigurationErrors(opts, policiesInput);
+  if (configurationErrors.length > 0) {
+    return invalidConfigurationPlan(
+      Array.isArray(workloads) ? workloads : [],
+      policies,
+      telemetry,
+      configurationErrors,
+      nowMs
+    );
+  }
+
+  const activeLeases = opts.activeLeases ?? 0;
   const gate = evaluateResourceGate(telemetry, activeLeases, opts.resourceLimits);
   const billingGuardEnabled = opts.billingGuard?.enabled ?? true;
   const allowGuardedPools = opts.billingGuard?.allowGuardedPools ?? false;
@@ -466,6 +498,7 @@ export function planQuotaFanout(
   const allowMutating = opts.allowMutating ?? false;
   const availableExecutors = opts.availableExecutors ? new Set(opts.availableExecutors) : null;
   const maxConcurrencyPerPool = opts.maxConcurrencyPerPool ?? 1;
+  const strictV1Mode = opts.quotaPolicies !== undefined;
 
   const getObs = (pool: string): PoolObservation | null => {
     if (opts.observationSource) return opts.observationSource.getObservation(pool);
@@ -473,10 +506,12 @@ export function planQuotaFanout(
   };
 
   const decisions: PoolDecision[] = [];
-  const admittedPools: Array<{ policy: PoolPolicy; decision: PoolDecision; index: number; suggestedDelayMs: number }> = [];
+  const admittedPools: Array<{ policy: PoolPolicy; decision: PoolDecision; index: number }> = [];
 
   policies.forEach((policy, index) => {
-    const rawObs = getObs(policy.pool);
+    // Strict v1 mode consumes only explicit in-memory quotaObservations and
+    // cooldownStates. It never calls the legacy observation source.
+    const rawObs = strictV1Mode ? null : getObs(policy.pool);
     const obs =
       rawObs && typeof rawObs === "object"
         ? {
@@ -490,69 +525,125 @@ export function planQuotaFanout(
 
     const reasons: string[] = [];
     const notes: string[] = [];
+    let admitted = false;
+    let verdict = "quota_policy_missing";
+    let decisionEvidence: PoolDecision["evidence"] = {
+      remainingPct: null,
+      resetAt: null,
+      callsIn5hWindow: obs?.callsIn5hWindow ?? 0,
+      nextEligibleAt: null,
+    };
 
-    if (billingGuardEnabled && policy.billingGuard && !allowGuardedPools) {
-      reasons.push("billing_guard_excluded");
-    }
+    if (opts.quotaPolicies !== undefined) {
+      // Strict v1 mode: all registry candidates must have an explicit, matching
+      // policy. A missing/invalid policy or quota observation fails closed.
+      const hasPolicy = Object.prototype.hasOwnProperty.call(opts.quotaPolicies, policy.pool);
+      const rawQuotaPolicy = hasPolicy ? opts.quotaPolicies[policy.pool] : null;
+      const validatedPolicy = hasPolicy ? validateQuotaPolicy(rawQuotaPolicy) : null;
 
-    if (availableExecutors && !availableExecutors.has(policy.executor)) {
-      reasons.push("executor_unavailable");
-    }
+      if (!hasPolicy) {
+        reasons.push("quota_policy_missing");
+        notes.push("strict_quota_policy_v1_enabled");
+      } else if (!validatedPolicy?.valid || !validatedPolicy.value) {
+        reasons.push("policy_invalid");
+        notes.push(...(validatedPolicy?.errors ?? ["policy could not be validated"]));
+      } else if (validatedPolicy.value.pool_id !== policy.pool) {
+        reasons.push("quota_policy_pool_mismatch");
+        notes.push(`policy.pool_id must match registry pool "${policy.pool}"`);
+      } else {
+        const eligibility = evaluateQuotaEligibility(
+          validatedPolicy.value,
+          Object.prototype.hasOwnProperty.call(opts.quotaObservations ?? {}, policy.pool)
+            ? opts.quotaObservations?.[policy.pool] ?? null
+            : null,
+          {
+            nowMs,
+            billingAllowed: !(
+              billingGuardEnabled &&
+              policy.billingGuard &&
+              !allowGuardedPools
+            ),
+            executorAvailable:
+              availableExecutors === null || availableExecutors.has(policy.executor),
+            cooldownUntil: strictV1Mode
+              ? opts.cooldownStates?.[policy.pool] ?? null
+              : obs?.cooldownUntil ?? null,
+          }
+        );
 
-    const cap5h = evaluateFiveHourCap(policy, obs, nowMs);
-    if (cap5h.reached && cap5h.reason) {
-      reasons.push(cap5h.reason);
-    }
+        reasons.push(...eligibility.reasons);
+        notes.push(...eligibility.notes);
+        admitted = eligibility.eligible;
+        verdict = admitted
+          ? validatedPolicy.value.hardLimit.kind === "unlimited"
+            ? "rate_limit_only"
+            : "normal"
+          : reasons[0] ?? "quota_ineligible";
 
-    const pacing = evaluatePoolPacing(policy, obs, nowMs);
-    if (pacing.verdict === "cooldown" || pacing.verdict === "exhausted") {
-      reasons.push(pacing.reason);
-    }
-
-    const fiveHourPacing = evaluateFiveHourPacing(policy, obs, nowMs);
-    if (obs === null || obs.remainingPct === null) {
-      notes.push("quota_unknown");
-      if (requireObservations && policy.cadence !== "rate_limit_only") {
-        reasons.push("observation_required");
+        const remaining = eligibility.evidence.remaining;
+        const limit = eligibility.evidence.limit;
+        decisionEvidence = {
+          remainingPct:
+            remaining !== null && limit !== null && limit > 0
+              ? (remaining / limit) * 100
+              : null,
+          // Strict v1 mode never synthesizes a reset timestamp from local time.
+          resetAt: eligibility.evidence.reset_at,
+          callsIn5hWindow: obs?.callsIn5hWindow ?? 0,
+          nextEligibleAt: eligibility.nextEligibleAt,
+        };
       }
-    }
 
-    const admitted = reasons.length === 0;
-    const nextEligibleAt = cap5h.nextEligibleAt ?? pacing.nextEligibleAt ?? fiveHourPacing.nextEligibleAt;
-    const derivedResetAt = obs?.resetAt ?? resolveNextResetAt(policy.cadence, nowMs, policy.resetTimeZone);
+    } else {
+      // Backward-compatible legacy path. Existing callers can migrate to strict
+      // v1 mode by supplying a complete quotaPolicies map.
+      if (billingGuardEnabled && policy.billingGuard && !allowGuardedPools) {
+        reasons.push("billing_guard_excluded");
+      }
+
+      if (availableExecutors && !availableExecutors.has(policy.executor)) {
+        reasons.push("executor_unavailable");
+      }
+
+      const pacing = evaluatePoolPacing(policy, obs, nowMs);
+      if (pacing.verdict === "cooldown" || pacing.verdict === "exhausted") {
+        reasons.push(pacing.reason);
+      }
+
+      if (obs === null || obs.remainingPct === null) {
+        notes.push("quota_unknown");
+        if (requireObservations && policy.cadence !== "rate_limit_only") {
+          reasons.push("observation_required");
+        }
+      }
+
+      admitted = reasons.length === 0;
+      verdict = admitted ? pacing.verdict : reasons[0]!;
+      decisionEvidence = {
+        remainingPct: obs?.remainingPct ?? null,
+        resetAt: obs?.resetAt ?? resolveNextResetAt(policy.cadence, nowMs, policy.resetTimeZone),
+        callsIn5hWindow: obs?.callsIn5hWindow ?? 0,
+        nextEligibleAt: pacing.nextEligibleAt,
+      };
+    }
 
     const decision: PoolDecision = {
       pool: policy.pool,
       executor: policy.executor,
-      verdict: admitted ? pacing.verdict : reasons[0]!,
+      verdict,
       admitted,
       reasons,
       notes,
-      evidence: {
-        remainingPct: obs?.remainingPct ?? null,
-        resetAt: derivedResetAt,
-        callsIn5hWindow: obs?.callsIn5hWindow ?? 0,
-        nextEligibleAt,
-        ...(fiveHourPacing.suggestedDelayMs > 0 ? { suggestedDelayMs: fiveHourPacing.suggestedDelayMs } : {}),
-      },
+      evidence: decisionEvidence,
     };
     decisions.push(decision);
     if (admitted) {
-      admittedPools.push({ policy, decision, index, suggestedDelayMs: fiveHourPacing.suggestedDelayMs });
+      admittedPools.push({ policy, decision, index });
     }
   });
 
-  // Deterministic ranking: verdict priority -> remainingPct desc -> canonical registry order
-  admittedPools.sort((a, b) => {
-    const va = VERDICT_PRIORITY[a.decision.verdict] ?? 99;
-    const vb = VERDICT_PRIORITY[b.decision.verdict] ?? 99;
-    if (va !== vb) return va - vb;
-    const ra = a.decision.evidence.remainingPct ?? -1;
-    const rb = b.decision.evidence.remainingPct ?? -1;
-    if (ra !== rb) return rb - ra;
-    return a.index - b.index;
-  });
-
+  // Keep registry order. The cursor below rotates after the last-used pool;
+  // quota cadence labels never affect turn order.
   const assignments: Assignment[] = [];
   const deferred: Array<{ workloadId: string; reason: string; nextEligibleAt: string | null }> = [];
 
@@ -569,12 +660,22 @@ export function planQuotaFanout(
       assignments,
       deferred,
       escalation: "none",
+      lastPool: opts.lastPool ?? null,
     };
   }
 
   const gateSlots = Math.max(0, gate.config.maxConcurrentProcesses - activeLeases);
   const maxParallel = opts.maxParallel !== undefined ? Math.min(opts.maxParallel, gateSlots) : gateSlots;
   const poolUsage = new Map<string, number>();
+  let cursor = 0;
+  if (opts.lastPool) {
+    const lastRegistryIndex = policies.findIndex((policy) => policy.pool === opts.lastPool);
+    if (lastRegistryIndex >= 0) {
+      const nextIndex = admittedPools.findIndex((candidate) => candidate.index > lastRegistryIndex);
+      cursor = nextIndex >= 0 ? nextIndex : 0;
+    }
+  }
+  let lastPool = opts.lastPool ?? null;
 
   for (const workload of workloads) {
     if (!workload.readOnly && !allowMutating) {
@@ -587,50 +688,44 @@ export function planQuotaFanout(
       continue;
     }
 
-    const maxRank = workload.maxCostTier ? COST_TIER_RANK[workload.maxCostTier] : Infinity;
-    let tierBlocked = false;
     let chosen: (typeof admittedPools)[number] | null = null;
-
-    for (const candidate of admittedPools) {
+    let chosenIndex = -1;
+    for (let offset = 0; offset < admittedPools.length; offset += 1) {
+      const candidateIndex = (cursor + offset) % Math.max(1, admittedPools.length);
+      const candidate = admittedPools[candidateIndex];
+      if (!candidate) continue;
       const poolCap = candidate.policy.maxConcurrency ?? maxConcurrencyPerPool;
       const used = poolUsage.get(candidate.policy.pool) ?? 0;
       if (used >= poolCap) continue;
 
-      if (COST_TIER_RANK[candidate.policy.costTier] > maxRank) {
-        tierBlocked = true;
-        continue;
-      }
-
       if (workload.requiredCapabilities?.length) {
         const caps = new Set(candidate.policy.capabilities ?? []);
-        if (!workload.requiredCapabilities.every((c) => caps.has(c))) continue;
+        if (!workload.requiredCapabilities.every((capability) => caps.has(capability))) continue;
       }
 
       chosen = candidate;
+      chosenIndex = candidateIndex;
       break;
     }
 
     if (!chosen) {
-      const earliestReset =
-        decisions
-          .map((d) => d.evidence.nextEligibleAt)
-          .filter((x): x is string => Boolean(x))
-          .sort()[0] ?? null;
-      deferred.push({
-        workloadId: workload.id,
-        reason: tierBlocked ? "tier_escalation_blocked" : "no_eligible_pools",
-        nextEligibleAt: earliestReset,
-      });
+      const earliestReset = decisions
+        .map((decision) => decision.evidence.nextEligibleAt)
+        .filter((value): value is string => Boolean(value))
+        .sort()[0] ?? null;
+      deferred.push({ workloadId: workload.id, reason: "no_eligible_pools", nextEligibleAt: earliestReset });
       continue;
     }
 
     poolUsage.set(chosen.policy.pool, (poolUsage.get(chosen.policy.pool) ?? 0) + 1);
+    lastPool = chosen.policy.pool;
+    cursor = (chosenIndex + 1) % admittedPools.length;
     assignments.push({
       workloadId: workload.id,
       pool: chosen.policy.pool,
       executor: chosen.policy.executor,
       verdict: chosen.decision.verdict,
-      suggestedDelayMs: chosen.suggestedDelayMs,
+      suggestedDelayMs: 0,
     });
   }
 
@@ -642,6 +737,7 @@ export function planQuotaFanout(
     assignments,
     deferred,
     escalation: "none",
+    lastPool,
   };
 }
 
