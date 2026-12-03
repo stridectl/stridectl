@@ -5,6 +5,16 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-03
+
+### Added
+- MIT `LICENSE` file and `license` field in `package.json`.
+- Tag-triggered release workflow (`.github/workflows/release.yml`) that verifies tag, `package.json`, `src/index.tsx`, and changelog alignment, creates the GitHub Release, and publishes to npm with provenance behind a manually approved `npm-publish` environment.
+
+### Improved
+- Package metadata: `repository`, `homepage`, `bugs`, and `publishConfig.access`, so the npm page links back to GitHub.
+- Release runbook documents the automated workflow and its one-time setup.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

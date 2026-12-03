@@ -1,0 +1,94 @@
+name: Release
+
+# Pushing a vX.Y.Z tag is the gated operator action (see docs/RELEASING.md).
+# The tag is verified against package.json, src/index.tsx and CHANGELOG.md,
+# a GitHub Release is created if one does not exist, and npm publication
+# waits for manual approval in the `npm-publish` environment.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check version alignment
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          SRC_VERSION="$(grep -oE '\.version\("[^"]+"\)' src/index.tsx | head -1 | sed -E 's/.*\("([^"]+)"\)/\1/')"
+          echo "tag=$TAG_VERSION package.json=$PKG_VERSION src/index.tsx=$SRC_VERSION"
+          [ "$TAG_VERSION" = "$PKG_VERSION" ] || { echo "::error::Tag does not match package.json version"; exit 1; }
+          [ "$TAG_VERSION" = "$SRC_VERSION" ] || { echo "::error::Tag does not match src/index.tsx version"; exit 1; }
+          grep -q "^## \[$TAG_VERSION\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no entry for $TAG_VERSION"; exit 1; }
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm pack --dry-run
+
+  github-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub Release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping."
+            exit 0
+          fi
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+
+  npm-publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    # Configure required reviewers on this environment in the repo settings
+    # so publication stays a gated, human-approved action.
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Skip if this version is already on npm
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          if npm view "$NAME@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+            echo "$NAME@${GITHUB_REF_NAME#v} is already published; skipping."
+            echo "SKIP_PUBLISH=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish with provenance
+        if: env.SKIP_PUBLISH != '1'
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

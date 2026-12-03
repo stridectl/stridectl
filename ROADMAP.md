@@ -20,16 +20,22 @@
 - Atomic `0600` session persistence (`src/runtime/sessions.ts`) and unified `stridectl session list|inspect` + `stridectl telemetry` CLI commands.
 - Co-CLI architecture & compatibility matrix (`docs/CO_CLI_ARCHITECTURE.md`) and clean consumer installation verification.
 
-## In Progress
-
 ### `STRIDECTL-MILESTONE-02` — Contributor & Community Foundation
-- Contributor guide (`CONTRIBUTING.md`), Code of Conduct (`CODE_OF_CONDUCT.md`), Security Policy (`SECURITY.md`).
+- Contributor guide (`CONTRIBUTING.md`), Code of Conduct (`CODE_OF_CONDUCT.md`), and Security Policy (`SECURITY.md`).
 - Standardized GitHub Issue forms and PR template.
-- Public roadmap, backend compatibility status matrix, changelog, and release runbook.
+- Public roadmap, changelog, and release runbook.
+
+### Cross-Platform CI Matrix
+- GitHub Actions verification across Ubuntu, macOS, and Windows with Node.js 20 and 22 (six CI lanes).
+- Each lane runs `npm ci`, typecheck, the offline test suite, and `npm pack --dry-run`.
+
+### `STRIDECTL-SESSION-PRUNE-001` — Safe Session Archival
+- `stridectl session prune` archives only completed sessions older than a configurable retention period; dry-run is the default and `--apply` is explicit.
+- Recovery of interrupted archive writes, collision and symlink safeguards, restrictive permissions, and idempotent re-runs.
+- Covered by offline regression tests in `test/stridectl.test.mjs`.
 
 ## Planned
 
-- **Cross-Platform CI Matrix:** Expand automated test coverage to macOS and Windows runners alongside Linux.
 - **Additional Backend Adapters:** Community-proposed native AI CLI adapters (e.g., Aider, Claude Code, Gemini CLI) implementing `AIBackendAdapter` without forking native tools.
 - **Live TUI Supervision View:** Connect `ExecutionSupervisor` streaming events and permission prompts directly into `SessionView.tsx` for non-OpenCode backends.
 - **Workspace Management Commands:** `stridectl workspace create|list` wrappers around canonical `workspace.yaml` profiles.
@@ -38,5 +44,4 @@
 
 1. **Add JSONL parser edge-case tests** in `test/stridectl.test.mjs` for partial/multi-byte UTF-8 chunks in `normalizeBackendLine()`.
 2. **Improve `stridectl doctor` human-readable output** with clearer hints when a backend binary is missing vs. installed-but-unconfigured.
-3. **Add `stridectl session prune`** to archive or remove old completed session files under `~/.stridectl/sessions/`.
-4. **Propose a new backend adapter** using the Backend Integration Proposal issue form.
+3. **Propose a new backend adapter** using the Backend Integration Proposal issue form.
