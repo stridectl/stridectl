@@ -65,7 +65,7 @@ const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
       },
     ],
     profileConfigPaths: (home, ws) => [
-      join(home, ".stridectl", "profiles", ws, "opencode", "opencode.json"),
+      join(home, ".stridectl", "profiles", ws, "opencode.json"),
     ],
     buildExecArgs: (req) => [
       "run",

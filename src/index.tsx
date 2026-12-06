@@ -88,6 +88,7 @@ const VALID_ENGINES: EngineId[] = ["opencode", "codex", "goose"];
 
 function LauncherView({
   attachUrl,
+  attachPassword,
   spawnRequested,
   engine = "opencode",
   profile,
@@ -95,6 +96,7 @@ function LauncherView({
   dryRun,
 }: {
   attachUrl?: string;
+  attachPassword?: string;
   spawnRequested?: boolean;
   engine?: EngineId;
   profile?: string;
@@ -137,7 +139,16 @@ function LauncherView({
 
   useEffect(() => {
     if (attachUrl) {
-      const client = createOpencodeClient({ baseUrl: attachUrl });
+      const client = createOpencodeClient({
+        baseUrl: attachUrl,
+        ...(attachPassword
+          ? {
+              headers: {
+                Authorization: `Basic ${Buffer.from(`opencode:${attachPassword}`).toString("base64")}`,
+              },
+            }
+          : {}),
+      });
       client.config
         .get()
         .then(() => setAttachedUrl(attachUrl))
@@ -172,10 +183,10 @@ function LauncherView({
           : "No AI CLIs detected. Run `stridectl doctor` for environment details."
       );
     });
-  }, [attachUrl, spawnRequested, engine, profile, autoConfirm, dryRun]);
+  }, [attachUrl, attachPassword, spawnRequested, engine, profile, autoConfirm, dryRun]);
 
   if (attachedUrl) {
-    return <SessionView baseUrl={attachedUrl} profile={profile} />;
+    return <SessionView baseUrl={attachedUrl} password={attachPassword} profile={profile} />;
   }
 
   return (
@@ -374,6 +385,7 @@ program
   .command("run", { isDefault: true })
   .description("Launch interactive TUI (attaches to --url by default; never auto-spawns)")
   .option("--url <url>", "Attach to an existing headless OpenCode server URL")
+  .option("--password <token>", "Optional Basic auth password for --url (defaults to OPENCODE_SERVER_PASSWORD)")
   .option("--spawn", "Explicitly opt in to spawning an isolated engine process")
   .option("-e, --engine <engine>", "Target engine (opencode, codex, goose)", "opencode")
   .option("-p, --profile <name>", "Isolated profile name under ~/.stridectl/profiles", "default")
@@ -382,6 +394,7 @@ program
   .action(
     (opts: {
       url?: string;
+      password?: string;
       spawn?: boolean;
       engine?: string;
       profile?: string;
@@ -396,6 +409,7 @@ program
       render(
         <LauncherView
           attachUrl={opts.url}
+          attachPassword={opts.password ?? process.env.OPENCODE_SERVER_PASSWORD}
           spawnRequested={opts.spawn}
           engine={(opts.engine as EngineId) ?? "opencode"}
           profile={opts.profile}
