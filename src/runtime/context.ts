@@ -228,3 +228,136 @@ export class SessionContextManager {
     });
   }
 }
+
+/**
+ * Multi-Agent Headless Architecture — Shared Context Store (MAH-003).
+ *
+ * In-memory key-value store with optional TTL-based expiry.
+ * Pure, additive module with zero external dependencies.
+ */
+
+export interface ContextStoreOptions {
+  /** Optional injectable clock for deterministic TTL testing. Returns current time in milliseconds. */
+  now?: () => number;
+}
+
+interface ContextEntry {
+  value: unknown;
+  expiresAt: number | null; // null = no expiry
+}
+
+/**
+ * Shared context store for cross-agent memory with TTL support.
+ * Thread-safe for single-threaded JS event loop; not designed for multi-process sharing.
+ */
+export class ContextStore {
+  private readonly store = new Map<string, ContextEntry>();
+  private readonly now: () => number;
+
+  /**
+   * Create a new ContextStore.
+   * @param options - Optional configuration including injectable clock for testing.
+   */
+  constructor(options: ContextStoreOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /**
+   * Store a value with optional TTL.
+   * @param key - Non-empty string key
+   * @param value - Any value to store
+   * @param ttlMs - Optional time-to-live in milliseconds
+   * @throws {Error} if key is empty or not a string
+   */
+  put(key: string, value: unknown, ttlMs?: number): void {
+    if (!key || typeof key !== "string" || key.trim() === "") {
+      throw new Error("invalid_key: key must be a non-empty string");
+    }
+
+    const now = this.now();
+    const expiresAt = typeof ttlMs === "number" && ttlMs > 0 ? now + ttlMs : null;
+
+    this.store.set(key, { value, expiresAt });
+  }
+
+  /**
+   * Retrieve a value by key. Returns undefined and evicts if expired.
+   * @param key - Key to retrieve
+   * @returns The stored value, or undefined if not found or expired
+   */
+  get<T = unknown>(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) {
+      return undefined;
+    }
+
+    const now = this.now();
+    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+      this.store.delete(key);
+      return undefined;
+    }
+
+    return entry.value as T;
+  }
+
+  /**
+   * Delete a key from the store.
+   * @param key - Key to delete
+   * @returns true if key was found and deleted, false otherwise
+   */
+  delete(key: string): boolean {
+    return this.store.delete(key);
+  }
+
+  /**
+   * Check if a key exists and is not expired.
+   * @param key - Key to check
+   * @returns true if key exists and is not expired, false otherwise
+   */
+  has(key: string): boolean {
+    const entry = this.store.get(key);
+    if (!entry) {
+      return false;
+    }
+
+    const now = this.now();
+    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+      this.store.delete(key);
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Get a snapshot of all non-expired key-value pairs.
+   * @returns Object containing all valid (non-expired) entries
+   */
+  snapshot(): Record<string, unknown> {
+    const now = this.now();
+    const result: Record<string, unknown> = {};
+
+    for (const [key, entry] of this.store.entries()) {
+      if (entry.expiresAt === null || entry.expiresAt > now) {
+        result[key] = entry.value;
+      } else {
+        // Clean up expired entry
+        this.store.delete(key);
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Clear all entries from the store.
+   */
+  clear(): void {
+    this.store.clear();
+  }
+
+  /** Number of entries currently in the store (including expired but not yet evicted). */
+  get size(): number {
+    return this.store.size;
+  }
+}
