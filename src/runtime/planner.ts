@@ -42,6 +42,15 @@ export interface TaskGraph {
  * @returns TaskGraph with nodes and dependency edges
  * @throws Error if goal is empty or whitespace-only
  */
+function stableGoalHash(normalizedGoal: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < normalizedGoal.length; i++) {
+    hash ^= normalizedGoal.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 export function decompose(goal: string, availableCapabilities: string[]): TaskGraph {
   // Validate non-empty goal
   if (!goal || typeof goal !== "string" || goal.trim() === "") {
@@ -50,7 +59,7 @@ export function decompose(goal: string, availableCapabilities: string[]): TaskGr
 
   const normalizedGoal = goal.trim().toLowerCase();
   const caps = [...availableCapabilities];
-  const timestamp = Date.now();
+  const timestamp = stableGoalHash(normalizedGoal);
 
   // Deterministic decomposition templates based on goal keywords
   let nodes: TaskNode[] = [];
