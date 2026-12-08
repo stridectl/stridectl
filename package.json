@@ -25,7 +25,7 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/index.tsx",
-    "test": "npm run build && node --import tsx --test test/stridectl.test.mjs test/quota-scheduler.test.mjs test/quota-policy.test.mjs test/quota-journal.test.mjs test/prompt-cache.test.mjs test/summarizer.test.mjs test/compaction-envelope.test.mjs test/session-automation.test.mjs test/progressive-evolution.test.mjs test/thinking-prefs.test.mjs test/verify-adapter.test.mjs test/agent-registry.test.mjs test/message-bus.test.mjs test/context-store.test.mjs test/task-planner.test.mjs test/fleet-supervisor.test.mjs test/policy-engine.test.mjs test/resilience.test.mjs test/tracing.test.mjs test/quota-enforcer.test.mjs test/agent-lifecycle.test.mjs",
+    "test": "npm run build && node --import tsx --test test/stridectl.test.mjs test/quota-scheduler.test.mjs test/quota-policy.test.mjs test/quota-journal.test.mjs test/prompt-cache.test.mjs test/summarizer.test.mjs test/compaction-envelope.test.mjs test/session-automation.test.mjs test/progressive-evolution.test.mjs test/thinking-prefs.test.mjs test/verify-adapter.test.mjs test/agent-registry.test.mjs test/message-bus.test.mjs test/context-store.test.mjs test/task-planner.test.mjs test/fleet-supervisor.test.mjs test/policy-engine.test.mjs test/resilience.test.mjs test/tracing.test.mjs test/quota-enforcer.test.mjs test/agent-lifecycle.test.mjs test/team-keys.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
