@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoverEnvironment } from "./discover.js";
+import { isExecutableRegularFile, resolveOpenCodeExecutable } from "../adapters/backends.js";
 
 export type EngineId = "opencode" | "codex" | "goose";
 
@@ -27,27 +27,44 @@ export async function prepareEngineSpawn(opts: {
   const profileName = (opts.profile || "default").replace(/[^a-zA-Z0-9_-]/g, "-");
   const rootProfileDir = join(baseDir, "profiles", profileName);
 
-  // Prefer sandboxed binary in ~/.stridectl/bin/<engine>, fallback to discovered PATH binary
-  const sandboxBin = join(baseDir, "bin", engine);
-  let binary: string | null = null;
-  try {
-    await access(sandboxBin);
-    binary = sandboxBin;
-  } catch {
-    const envReport = await discoverEnvironment();
-    binary = envReport.tools[engine];
-  }
-
-  if (!binary) {
-    throw new Error(
-      `Engine "${engine}" binary not found. Install it or run \`stridectl doctor\` to check PATH.`
-    );
-  }
-
   const baseEnv: Record<string, string> = {
     PATH: `${join(baseDir, "bin")}:${process.env.PATH ?? ""}`,
     ...(opts.extraEnv ?? {}),
   };
+  const resolutionEnv = { ...process.env, ...baseEnv };
+
+  let binary: string | null = null;
+  if (engine === "opencode") {
+    const resolution = await resolveOpenCodeExecutable({
+      env: resolutionEnv,
+      homeDir: resolutionEnv.HOME ?? homedir(),
+      stridectlHome: typeof resolutionEnv.STRIDECTL_HOME === "string" && resolutionEnv.STRIDECTL_HOME.trim()
+        ? resolutionEnv.STRIDECTL_HOME.trim()
+        : baseDir,
+    });
+    if (!resolution.ok) {
+      const error = new Error(resolution.detail);
+      Object.assign(error, { code: resolution.reason, resolution });
+      throw error;
+    }
+    binary = resolution.binPath;
+  } else {
+    // Keep Codex and Goose selection unchanged, but require a regular executable file.
+    const sandboxBin = join(baseDir, "bin", engine);
+    if (await isExecutableRegularFile(sandboxBin)) {
+      binary = sandboxBin;
+    } else {
+      const envReport = await discoverEnvironment();
+      const discovered = envReport.tools[engine];
+      binary = discovered && await isExecutableRegularFile(discovered) ? discovered : null;
+    }
+  }
+
+  if (!binary) {
+    throw new Error(
+      "Engine " + engine + " binary not found or is not executable. Install it or run stridectl doctor to check PATH."
+    );
+  }
 
   if (engine === "opencode") {
     const port = opts.port ?? 0;

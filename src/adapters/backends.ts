@@ -10,9 +10,10 @@
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type AIBackendAdapter,
@@ -183,6 +184,163 @@ async function fileExists(target: string): Promise<boolean> {
   }
 }
 
+export interface OpenCodeResolutionSuccess {
+  ok: true;
+  binPath: string;
+  realPath: string;
+  source: "override" | "stridectl_sandbox" | "path" | "legacy_fallback";
+  checked: Array<{ candidate: string; source: string }>;
+  skipped: Array<{ candidate: string; source: string; realPath?: string; status: string }>;
+}
+
+export interface OpenCodeResolutionFailure {
+  ok: false;
+  reason: "invalid_opencode_bin" | "self_referential_wrapper" | "opencode_not_found";
+  binPath: null;
+  realPath: null;
+  detail: string;
+  checked: Array<{ candidate: string; source: string }>;
+  skipped: Array<{ candidate: string; source: string; realPath?: string; status: string }>;
+}
+
+export type OpenCodeResolution = OpenCodeResolutionSuccess | OpenCodeResolutionFailure;
+
+async function validateExecutable(candidate: string): Promise<
+  { ok: true; realPath: string } | { ok: false; status: "not_found" | "not_executable" | "broken_or_loop" }
+> {
+  let linkStat;
+  try {
+    linkStat = await lstat(candidate);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { ok: false, status: code === "ENOENT" || code === "ENOTDIR" ? "not_found" : "not_executable" };
+  }
+  try {
+    const realPath = await realpath(candidate);
+    if (!(await stat(realPath)).isFile()) return { ok: false, status: "not_executable" };
+    await access(realPath, constants.X_OK);
+    return { ok: true, realPath };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (linkStat.isSymbolicLink() && (code === "ENOENT" || code === "ELOOP")) {
+      return { ok: false, status: "broken_or_loop" };
+    }
+    return { ok: false, status: "not_executable" };
+  }
+}
+
+function hasOpenCodeWrapperSignature(realPath: string): Promise<boolean> {
+  return readFile(realPath, "utf8").then((contents) => {
+    const lines = contents.trim().split(/\r?\n/);
+    return lines.some((line) =>
+      /^exec\s+["']?\$\(dirname\s+["']?\$0["']?\)["']?\/opencode["']?\s+["']?\$@["']?\s*$/.test(line.trim())
+    );
+  }).catch(() => false);
+}
+
+/** Resolve OpenCode using opencode-resolver/v1 precedence and diagnostics. */
+export async function resolveOpenCodeExecutable(options: {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  cwd?: string;
+  stridectlHome?: string;
+} = {}): Promise<OpenCodeResolution> {
+  const env = options.env ?? process.env;
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const checked: OpenCodeResolution["checked"] = [];
+  const skipped: OpenCodeResolution["skipped"] = [];
+  const override = typeof env.OPENCODE_BIN === "string" ? env.OPENCODE_BIN.trim() : "";
+  const check = async (
+    candidateValue: string,
+    source: OpenCodeResolutionSuccess["source"],
+    failClosed = false
+  ) => {
+    const candidate = resolve(cwd, candidateValue);
+    checked.push({ candidate, source });
+    const validation = await validateExecutable(candidate);
+    if (!validation.ok) {
+      skipped.push({ candidate, source, status: validation.status });
+      return { selected: null, failure: failClosed ? "invalid_opencode_bin" as const : null };
+    }
+    if (await hasOpenCodeWrapperSignature(validation.realPath)) {
+      skipped.push({ candidate, source, realPath: validation.realPath, status: "self_referential_wrapper" });
+      return { selected: null, failure: failClosed ? "invalid_opencode_bin" as const : null };
+    }
+    return {
+      selected: { candidate, realPath: validation.realPath, source },
+      failure: null
+    };
+  };
+
+  if (override) {
+    const result = await check(override, "override", true);
+    if (!result.selected) {
+      return {
+        ok: false,
+        reason: result.failure ?? "invalid_opencode_bin",
+        binPath: null,
+        realPath: null,
+        detail: skipped.at(-1)?.status === "self_referential_wrapper"
+          ? `OPENCODE_BIN resolves to a self-referential OpenCode wrapper: ${resolve(cwd, override)}`
+          : `OPENCODE_BIN is not an executable regular file: ${resolve(cwd, override)}`,
+        checked,
+        skipped
+      };
+    }
+    const selected = result.selected;
+    return { ok: true, binPath: selected.candidate, realPath: selected.realPath, source: selected.source, checked, skipped };
+  }
+
+  const home = resolve(cwd, options.homeDir ?? (typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : homedir()));
+  const stridectlHome = resolve(cwd, options.stridectlHome ?? (typeof env.STRIDECTL_HOME === "string" && env.STRIDECTL_HOME.trim()
+    ? env.STRIDECTL_HOME.trim()
+    : join(home, ".stridectl")));
+  const sandboxResult = await check(join(stridectlHome, "bin", "opencode"), "stridectl_sandbox");
+  if (sandboxResult.selected) {
+    const selected = sandboxResult.selected;
+    return { ok: true, binPath: selected.candidate, realPath: selected.realPath, source: selected.source, checked, skipped };
+  }
+
+  const pathValue = typeof env.PATH === "string" ? env.PATH : "";
+  for (const entry of pathValue.split(delimiter)) {
+    if (!entry) continue;
+    const candidate = resolve(cwd, entry, "opencode");
+    checked.push({ candidate, source: "path" });
+    const validation = await validateExecutable(candidate);
+    if (!validation.ok) {
+      skipped.push({ candidate, source: "path", status: validation.status });
+      continue;
+    }
+    if (await hasOpenCodeWrapperSignature(validation.realPath)) {
+      skipped.push({ candidate, source: "path", realPath: validation.realPath, status: "self_referential_wrapper" });
+      continue;
+    }
+    return { ok: true, binPath: candidate, realPath: validation.realPath, source: "path", checked, skipped };
+  }
+
+  const legacyResult = await check(join(home, ".opencode", "bin", "opencode"), "legacy_fallback");
+  if (legacyResult.selected) {
+    const selected = legacyResult.selected;
+    return { ok: true, binPath: selected.candidate, realPath: selected.realPath, source: selected.source, checked, skipped };
+  }
+  const hadWrapper = skipped.some((item) => item.status === "self_referential_wrapper");
+  return {
+    ok: false,
+    reason: hadWrapper ? "self_referential_wrapper" : "opencode_not_found",
+    binPath: null,
+    realPath: null,
+    detail: hadWrapper
+      ? "Self-referential OpenCode wrappers were rejected and no later resolution tier succeeded."
+      : "No executable OpenCode binary was found in the configured resolution tiers.",
+    checked,
+    skipped
+  };
+}
+
+export async function isExecutableRegularFile(target: string): Promise<boolean> {
+  return (await validateExecutable(target)).ok;
+}
+
 async function locateInPath(
   bin: string,
   env: NodeJS.ProcessEnv
@@ -193,7 +351,8 @@ async function locateInPath(
       timeout: PROBE_TIMEOUT_MS,
       env,
     });
-    return stdout.split(/\r?\n/)[0]?.trim() || null;
+    const candidate = stdout.split(/\r?\n/)[0]?.trim() || null;
+    return candidate && await isExecutableRegularFile(candidate) ? candidate : null;
   } catch {
     return null;
   }
@@ -220,7 +379,7 @@ export function createBackendAdapter(
   options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {}
 ): AIBackendAdapter {
   const spec = BACKEND_SPECS[id];
-  const getHome = () => options.homeDir ?? homedir();
+  const getHome = () => options.homeDir ?? getEnv().HOME ?? homedir();
   const getEnv = () => options.env ?? process.env;
   const activeProcesses = new Map<string, ChildProcess>();
   const timedOutExecutions = new Set<string>();
@@ -233,7 +392,13 @@ export function createBackendAdapter(
     let binaryPath: string | null = null;
     let source: BackendInfo["source"] = "none";
 
-    if (await fileExists(sandboxBin)) {
+    if (id === "opencode") {
+      const resolution = await resolveOpenCodeExecutable({ env, homeDir: home });
+      if (resolution.ok) {
+        binaryPath = resolution.binPath;
+        source = resolution.source === "stridectl_sandbox" ? "sandbox" : "path";
+      }
+    } else if (await isExecutableRegularFile(sandboxBin)) {
       binaryPath = sandboxBin;
       source = "sandbox";
     } else {
