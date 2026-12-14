@@ -358,14 +358,17 @@ test("Co-CLI Stage 3: normalized errors, bounded timeout, permission ledger, and
   }
 
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage3-"));
-  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome, PATH: `${join(tempHome, ".opencode", "bin")}:${process.env.PATH || ""}` };
 
   try {
     const binDir = join(tempHome, ".stridectl", "bin");
     await mkdir(binDir, { recursive: true });
 
-    // Fake opencode binary that emits a 401 unauthorized stderr error
-    const fakeOpencode = join(binDir, "opencode");
+    // Fake user-owned OpenCode at its conventional home install path. StrideCtl-private
+    // ~/.stridectl/bin is deliberately not a discovery tier for this native backend.
+    const opencodeBinDir = join(tempHome, ".opencode", "bin");
+    await mkdir(opencodeBinDir, { recursive: true });
+    const fakeOpencode = join(opencodeBinDir, "opencode");
     await writeFile(
       fakeOpencode,
       '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "opencode-test 1.0.0"; exit 0; fi\necho "HTTP 401 Unauthorized: login required" >&2\nexit 1\n',
@@ -598,7 +601,7 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
   }
 
   const tempHome = await mkdtemp(join(tmpdir(), "stridectl-stage5-"));
-  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome };
+  const env = { ...process.env, HOME: tempHome, USERPROFILE: tempHome, PATH: `${join(tempHome, ".opencode", "bin")}:${process.env.PATH || ""}` };
 
   try {
     const binDir = join(tempHome, ".stridectl", "bin");
@@ -619,7 +622,8 @@ test("Co-CLI Stage 5: 3-backend conformance, execution-boundary permission gate,
         '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "goose 0.9.5"; exit 0; fi\nprintf "plain goose output"\n',
       ],
     ]) {
-      const p = join(binDir, bin);
+      const p = bin === "opencode" ? join(tempHome, ".opencode", "bin", bin) : join(binDir, bin);
+      if (bin === "opencode") await mkdir(join(tempHome, ".opencode", "bin"), { recursive: true });
       await writeFile(p, body, "utf8");
       await chmod(p, 0o755);
     }

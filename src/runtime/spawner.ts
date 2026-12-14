@@ -28,7 +28,7 @@ export async function prepareEngineSpawn(opts: {
   const rootProfileDir = join(baseDir, "profiles", profileName);
 
   const baseEnv: Record<string, string> = {
-    PATH: `${join(baseDir, "bin")}:${process.env.PATH ?? ""}`,
+    PATH: engine === "opencode" ? (process.env.PATH ?? "") : `${join(baseDir, "bin")}:${process.env.PATH ?? ""}`,
     ...(opts.extraEnv ?? {}),
   };
   const resolutionEnv = { ...process.env, ...baseEnv };
@@ -38,9 +38,6 @@ export async function prepareEngineSpawn(opts: {
     const resolution = await resolveOpenCodeExecutable({
       env: resolutionEnv,
       homeDir: resolutionEnv.HOME ?? homedir(),
-      stridectlHome: typeof resolutionEnv.STRIDECTL_HOME === "string" && resolutionEnv.STRIDECTL_HOME.trim()
-        ? resolutionEnv.STRIDECTL_HOME.trim()
-        : baseDir,
     });
     if (!resolution.ok) {
       const error = new Error(resolution.detail);

@@ -154,12 +154,24 @@ test("M03 explicit execution exercise calls execute, stream, and terminate only 
 test("M03 CLI --home and --exercise use fake backend executables and never expose env secret values", { skip: process.platform === "win32" }, async () => {
   const home = await mkdtemp(join(tmpdir(), "stridectl-verify-cli-"));
   const binDir = join(home, ".stridectl", "bin");
+  const userOpenCodeBinDir = join(home, ".opencode", "bin");
   const secret = "sk-m03-cli-secret-sentinel";
-  const env = { ...process.env, HOME: home, USERPROFILE: home, OPENAI_API_KEY: secret };
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    PATH: `${userOpenCodeBinDir}:${process.env.PATH || ""}`,
+    OPENAI_API_KEY: secret,
+  };
   try {
     await mkdir(binDir, { recursive: true });
+    await mkdir(userOpenCodeBinDir, { recursive: true });
+    // Place a stale sandbox opencode binary to assert the native CLI ownership guard ignores it.
+    const staleSandboxOpenCode = join(binDir, "opencode");
+    await writeFile(staleSandboxOpenCode, '#!/bin/sh\necho "stale-sandbox-opencode" >&2\nexit 99\n', "utf8");
+    await chmod(staleSandboxOpenCode, 0o755);
     for (const binary of ["opencode", "codex", "goose"]) {
-      const fixture = join(binDir, binary);
+      const fixture = binary === "opencode" ? join(userOpenCodeBinDir, binary) : join(binDir, binary);
       await writeFile(
         fixture,
         '#!/bin/sh\nif [ "$1" = "--version" ]; then echo fixture-1.0; exit 0; fi\nprintf \'{"type":"text","text":"fixture output"}\\n\'\nprintf \'{"type":"done","exitCode":0}\\n\'\nexit 0\n',
@@ -172,6 +184,8 @@ test("M03 CLI --home and --exercise use fake backend executables and never expos
     const report = JSON.parse(out.stdout);
     assert.equal(report.overallStatus, "passed");
     assert.equal(report.overallPass, true);
+    assert.equal(report.backends.opencode.discovery.binaryPath, join(userOpenCodeBinDir, "opencode"));
+    assert.notEqual(report.backends.opencode.discovery.source, "sandbox");
     assert.ok(!out.stdout.includes(secret));
     for (const backend of Object.values(report.backends)) {
       assert.equal(backend.discovery.installed, true);
@@ -320,7 +334,7 @@ test("M03-R3 terminates an execution returned after the execute deadline", async
 
 test("M03-R3 native headless adapter kills its child when the execute signal is aborted", { skip: process.platform === "win32" }, async () => {
   const home = await mkdtemp(join(tmpdir(), "stridectl-m03-abort-home-"));
-  const binDir = join(home, ".stridectl", "bin");
+  const binDir = join(home, ".opencode", "bin");
   try {
     await mkdir(binDir, { recursive: true });
     const fixture = join(binDir, "opencode");

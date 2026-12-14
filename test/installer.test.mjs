@@ -40,22 +40,14 @@ async function chmod(path, mode) {
   await chmod(path, mode);
 }
 
-test("installTool: opencode (npm ecosystem) dryRun returns correct structure without executing", async () => {
+test("installTool: OpenCode is user-managed and cannot be installed into the StrideCtl sandbox", async () => {
   const tempHome = await createTempHome();
   const baseDir = join(tempHome, ".stridectl");
-
   try {
-    const result = await installTool("opencode", { baseDir, dryRun: true });
-
-    assert.equal(result.tool.id, "opencode");
-    assert.equal(result.tool.ecosystem, "npm");
-    assert.equal(result.tool.pkg, "opencode-ai");
-    assert.equal(result.tool.binName, "opencode");
-    assert.equal(result.sandboxDir, join(baseDir, "tools", "npm", "opencode"));
-    assert.equal(result.binPath, join(baseDir, "bin", "opencode"));
-    assert.deepEqual(result.command, ["npm", "install", "--prefix", result.sandboxDir, "--no-save", "opencode-ai"]);
-    assert.deepEqual(result.env, {});
-    assert.equal(result.dryRun, true);
+    await assert.rejects(
+      installTool("opencode", { baseDir, dryRun: true }),
+      /native_cli_installation_not_managed:opencode/
+    );
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }
@@ -164,15 +156,11 @@ test("installTool: uv ecosystem uses discoverEnvironment for uv binary", async (
   }
 });
 
-test("installTool: default baseDir uses ~/.stridectl", async () => {
-  // We can't easily test the actual homedir without mocking, but we can verify
-  // the TOOL_CATALOG has correct entries
-  assert.ok(TOOL_CATALOG.opencode);
+test("installTool: default baseDir catalog excludes native OpenCode", async () => {
+  assert.equal(TOOL_CATALOG.opencode, undefined);
   assert.ok(TOOL_CATALOG.codex);
   assert.ok(TOOL_CATALOG.cline);
   assert.ok(TOOL_CATALOG.aider);
-
-  assert.equal(TOOL_CATALOG.opencode.ecosystem, "npm");
   assert.equal(TOOL_CATALOG.codex.ecosystem, "npm");
   assert.equal(TOOL_CATALOG.cline.ecosystem, "npm");
   assert.equal(TOOL_CATALOG.aider.ecosystem, "uv");
@@ -181,23 +169,10 @@ test("installTool: default baseDir uses ~/.stridectl", async () => {
 test("installTool: InstallResult has all required fields", async () => {
   const tempHome = await createTempHome();
   const baseDir = join(tempHome, ".stridectl");
-
   try {
-    const result = await installTool("opencode", { baseDir, dryRun: true });
-
-    // Verify all fields present
-    assert.ok("tool" in result);
-    assert.ok("sandboxDir" in result);
-    assert.ok("binPath" in result);
-    assert.ok("command" in result);
-    assert.ok("env" in result);
-    assert.ok("dryRun" in result);
-
-    // Verify tool spec structure
-    assert.ok("id" in result.tool);
-    assert.ok("ecosystem" in result.tool);
-    assert.ok("pkg" in result.tool);
-    assert.ok("binName" in result.tool);
+    const result = await installTool("codex", { baseDir, dryRun: true });
+    for (const key of ["tool", "sandboxDir", "binPath", "command", "env", "dryRun"]) assert.ok(key in result);
+    for (const key of ["id", "ecosystem", "pkg", "binName"]) assert.ok(key in result.tool);
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }
@@ -206,18 +181,10 @@ test("installTool: InstallResult has all required fields", async () => {
 test("installTool: npm ecosystem command array is properly formed", async () => {
   const tempHome = await createTempHome();
   const baseDir = join(tempHome, ".stridectl");
-
   try {
-    const result = await installTool("opencode", { baseDir, dryRun: true });
-
+    const result = await installTool("codex", { baseDir, dryRun: true });
     assert.ok(Array.isArray(result.command));
-    assert.equal(result.command[0], "npm");
-    assert.equal(result.command[1], "install");
-    assert.equal(result.command[2], "--prefix");
-    assert.equal(result.command[3], result.sandboxDir);
-    assert.equal(result.command[4], "--no-save");
-    assert.equal(result.command[5], "opencode-ai");
-    assert.equal(result.command.length, 6);
+    assert.deepEqual(result.command, ["npm", "install", "--prefix", result.sandboxDir, "--no-save", "@openai/codex"]);
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }
@@ -239,20 +206,13 @@ test("installTool: uv ecosystem command includes UV_TOOL_DIR and UV_TOOL_BIN_DIR
   }
 });
 
-test("installTool: multiple npm tools use separate sandbox directories", async () => {
+test("installTool: optional npm helpers use separate sandbox directories", async () => {
   const tempHome = await createTempHome();
   const baseDir = join(tempHome, ".stridectl");
-
   try {
-    const opencodeResult = await installTool("opencode", { baseDir, dryRun: true });
     const codexResult = await installTool("codex", { baseDir, dryRun: true });
     const clineResult = await installTool("cline", { baseDir, dryRun: true });
-
-    assert.notEqual(opencodeResult.sandboxDir, codexResult.sandboxDir);
-    assert.notEqual(opencodeResult.sandboxDir, clineResult.sandboxDir);
     assert.notEqual(codexResult.sandboxDir, clineResult.sandboxDir);
-
-    assert.ok(opencodeResult.sandboxDir.includes("tools/npm/opencode"));
     assert.ok(codexResult.sandboxDir.includes("tools/npm/codex"));
     assert.ok(clineResult.sandboxDir.includes("tools/npm/cline"));
   } finally {
@@ -276,7 +236,7 @@ test("installTool: uv tools share sandbox directory but have different bin paths
 });
 
 test("TOOL_CATALOG: all entries have required fields", () => {
-  const expectedTools = ["opencode", "codex", "cline", "aider"];
+  const expectedTools = ["codex", "cline", "aider"];
 
   for (const toolId of expectedTools) {
     const spec = TOOL_CATALOG[toolId];

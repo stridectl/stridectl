@@ -347,7 +347,7 @@ program
 
 program
   .command("install <tool>")
-  .description(`Install an AI CLI into ~/.stridectl/bin (${Object.keys(TOOL_CATALOG).join(", ")})`)
+  .description(`Install optional helper tools into ~/.stridectl/bin (${Object.keys(TOOL_CATALOG).join(", ")}); native backend CLIs are user-managed`)
   .option("--dry-run", "Print isolated install plan without downloading packages")
   .option("--json", "Output machine-readable JSON")
   .action(async (tool: string, opts: { dryRun?: boolean; json?: boolean }) => {

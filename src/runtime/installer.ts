@@ -3,19 +3,18 @@ import { mkdir, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { discoverEnvironment } from "./discover.ts";
+import { discoverEnvironment } from "./discover.js";
 
 const execFileAsync = promisify(execFile);
 
 export interface ToolSpec {
-  id: "opencode" | "codex" | "cline" | "aider";
+  id: "codex" | "cline" | "aider";
   ecosystem: "npm" | "uv";
   pkg: string;
   binName: string;
 }
 
 export const TOOL_CATALOG: Record<ToolSpec["id"], ToolSpec> = {
-  opencode: { id: "opencode", ecosystem: "npm", pkg: "opencode-ai", binName: "opencode" },
   codex: { id: "codex", ecosystem: "npm", pkg: "@openai/codex", binName: "codex" },
   cline: { id: "cline", ecosystem: "npm", pkg: "cline", binName: "cline" },
   aider: { id: "aider", ecosystem: "uv", pkg: "aider-chat", binName: "aider" },
@@ -31,9 +30,12 @@ export interface InstallResult {
 }
 
 export async function installTool(
-  toolId: ToolSpec["id"],
+  toolId: ToolSpec["id"] | "opencode",
   opts: { baseDir?: string; dryRun?: boolean } = {}
 ): Promise<InstallResult> {
+  if (toolId === "opencode") {
+    throw new Error("native_cli_installation_not_managed:opencode; install OpenCode independently and let StrideCtl discover it");
+  }
   const spec = TOOL_CATALOG[toolId];
   const baseDir = opts.baseDir ?? join(homedir(), ".stridectl");
   const binDir = join(baseDir, "bin");

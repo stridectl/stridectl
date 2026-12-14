@@ -188,7 +188,7 @@ export interface OpenCodeResolutionSuccess {
   ok: true;
   binPath: string;
   realPath: string;
-  source: "override" | "stridectl_sandbox" | "path" | "legacy_fallback";
+  source: "override" | "path" | "legacy_fallback";
   checked: Array<{ candidate: string; source: string }>;
   skipped: Array<{ candidate: string; source: string; realPath?: string; status: string }>;
 }
@@ -243,7 +243,6 @@ export async function resolveOpenCodeExecutable(options: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   cwd?: string;
-  stridectlHome?: string;
 } = {}): Promise<OpenCodeResolution> {
   const env = options.env ?? process.env;
   const cwd = resolve(options.cwd ?? process.cwd());
@@ -292,15 +291,6 @@ export async function resolveOpenCodeExecutable(options: {
   }
 
   const home = resolve(cwd, options.homeDir ?? (typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : homedir()));
-  const stridectlHome = resolve(cwd, options.stridectlHome ?? (typeof env.STRIDECTL_HOME === "string" && env.STRIDECTL_HOME.trim()
-    ? env.STRIDECTL_HOME.trim()
-    : join(home, ".stridectl")));
-  const sandboxResult = await check(join(stridectlHome, "bin", "opencode"), "stridectl_sandbox");
-  if (sandboxResult.selected) {
-    const selected = sandboxResult.selected;
-    return { ok: true, binPath: selected.candidate, realPath: selected.realPath, source: selected.source, checked, skipped };
-  }
-
   const pathValue = typeof env.PATH === "string" ? env.PATH : "";
   for (const entry of pathValue.split(delimiter)) {
     if (!entry) continue;
@@ -396,7 +386,7 @@ export function createBackendAdapter(
       const resolution = await resolveOpenCodeExecutable({ env, homeDir: home });
       if (resolution.ok) {
         binaryPath = resolution.binPath;
-        source = resolution.source === "stridectl_sandbox" ? "sandbox" : "path";
+        source = "path";
       }
     } else if (await isExecutableRegularFile(sandboxBin)) {
       binaryPath = sandboxBin;

@@ -12,13 +12,21 @@ StrideCtl is a **Co-CLI (Companion CLI)** control plane that sits above standard
 
 | Backend | Integration | Auth / Execution | Binary Resolution | Headless Capabilities | Implementation Status (Repo Evidence) |
 |---|---|---|---|---|---|
-| **OpenCode** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/opencode` → `PATH` | `structured_sdk`, `headless_cli`, `json_stream` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, `SessionView` SDK attach; 7/7 offline tests PASS) |
+| **OpenCode** | Adapter (`backends.ts`) | Native / Native | `OPENCODE_BIN` → user `PATH` → `~/.opencode/bin/opencode` fallback | `structured_sdk`, `headless_cli`, `json_stream` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, `SessionView` SDK attach; 7/7 offline tests PASS) |
 | **Codex** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/codex` → `PATH` | `headless_cli`, `json_stream` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, profile sync; 7/7 offline tests PASS) |
 | **Goose** | Adapter (`backends.ts`) | Native / Native | `~/.stridectl/bin/goose` → `PATH` | `headless_cli` | **Implemented & verified offline** (`discover`, `checkAuthentication`, `prepare`, `execute`, `stream`, `terminate`, profile sync; 7/7 offline tests PASS) |
 
-*Note: Verification above reflects offline unit/integration tests with local sandbox binaries and consumer-install discovery checks. Live provider API execution depends on the user's native CLI authentication and is intentionally excluded from automated CI.*
+*Note: Verification above reflects offline unit/integration tests with isolated test fixtures and consumer-install discovery checks. Live provider API execution depends on the user's native CLI authentication and is intentionally excluded from automated CI.*
 
-## 3. Security & Reliability Invariants
+## 3. Native CLI Ownership
+
+OpenCode is an independently installed, user-owned backend. StrideCtl may discover, validate, supervise, and invoke the native executable through its supported interface; it must not install, clone, fork, replace, relocate, wrap, or prioritize a private managed copy. Default discovery checks an explicit `OPENCODE_BIN`, then the user's `PATH`, then the standard `~/.opencode/bin/opencode` fallback. StrideCtl must not prepend `~/.stridectl/bin` to OpenCode's child `PATH`.
+
+The native OpenCode installation, authentication, session database, cache, and user configuration remain outside StrideCtl installation and cleanup operations. Any future install/migration work requires a separate, explicit user authorization and must preserve those data stores.
+
+See [Native CLI Ownership Guard](NATIVE-CLI-OWNERSHIP.md) for the enforceable policy and regression gates.
+
+## 4. Security & Reliability Invariants
 
 - **Atomic Session Writes:** Temp-file + `rename` with `0700` directory and `0600` file permissions.
 - **Execution-Boundary Permission Gate:** `ExecutionSupervisor.run()` evaluates `permissionGate` (`evaluatePermissionPolicy`) before spawning any child process; rejected tools fail closed with `permission_denied:<tool>`.
