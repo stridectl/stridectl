@@ -72,6 +72,9 @@ const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
     ],
     buildExecArgs: (req) => [
       "run",
+      // --standalone is mandatory: without it `opencode run` attaches to a
+      // background/Desktop service instead of an isolated headless process.
+      "--standalone",
       "--format",
       "json",
       ...(req.model ? ["--model", req.model] : []),
