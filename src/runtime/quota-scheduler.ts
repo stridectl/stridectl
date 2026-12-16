@@ -159,21 +159,57 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const BASE_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 8 * 60_000;
 
+// Canonical pool ids (MM-NAMING-SYSTEM): renamed only where this binding
+// is the canonical (pool, executor) binding. Distinct-binding legacy names
+// stay (opencode-console-google, opencode-vercel-ai-gateway, cline-free,
+// kilo-gateway) — see LEGACY_POOL_ALIASES for observation/policy lookups.
 export const DEFAULT_FREE_POOL_REGISTRY: readonly PoolPolicy[] = Object.freeze([
-  { pool: "opencode-console-nvidia", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
-  { pool: "opencode-console-openrouter", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "nvidia-opencode", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "openrouter-opencode", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
   { pool: "opencode-console-google", executor: "opencode", cadence: "daily", dailyLimit: 100, quotaWindow: "day", billingGuard: false, limitKnown: true },
-  { pool: "opencode-console-groq", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "groq-opencode", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
   { pool: "opencode-vercel-ai-gateway", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
-  { pool: "opencode-tidepool-free", executor: "opencode", cadence: "monthly", quotaWindow: "month", billingGuard: false, limitKnown: true },
-  { pool: "cloudflare-workers-ai", executor: "cloudflare", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
-  { pool: "vercel-ai-gateway", executor: "vercel", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "opencode-opencode", executor: "opencode", cadence: "monthly", quotaWindow: "month", billingGuard: false, limitKnown: true },
+  { pool: "cloudflare-direct", executor: "cloudflare", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "vercel-direct", executor: "vercel", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
   { pool: "cline-free", executor: "cline", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
   { pool: "mistral-vibe", executor: "vibe", cadence: "monthly", quotaWindow: "month", billingGuard: false, limitKnown: true },
-  { pool: "nous-hermes-free", executor: "hermes", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
+  { pool: "nous-hermes", executor: "hermes", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
   { pool: "kilo-gateway", executor: "kilo", cadence: "rate_limit_only", billingGuard: false, limitKnown: false },
-  { pool: "gemini-api-key", executor: "gemini-api", cadence: "daily", dailyLimit: 50, quotaWindow: "day", resetTimeZone: "America/Los_Angeles", billingGuard: false, limitKnown: true },
+  { pool: "gemini-api", executor: "gemini-api", cadence: "daily", dailyLimit: 50, quotaWindow: "day", resetTimeZone: "America/Los_Angeles", billingGuard: false, limitKnown: true },
 ]);
+
+const LEGACY_POOL_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  "opencode-console-nvidia": "nvidia-opencode",
+  "opencode-console-openrouter": "openrouter-opencode",
+  "opencode-console-groq": "groq-opencode",
+  "opencode-tidepool-free": "opencode-opencode",
+  "cloudflare-workers-ai": "cloudflare-direct",
+  "vercel-ai-gateway": "vercel-direct",
+  "nous-hermes-free": "nous-hermes",
+  "gemini-api-key": "gemini-api",
+});
+
+function poolLookupKeys(pool: string): string[] {
+  return [pool, ...Object.keys(LEGACY_POOL_ALIASES).filter((k) => LEGACY_POOL_ALIASES[k] === pool)];
+}
+
+function lookupByPool<T>(record: Record<string, T> | undefined | null, pool: string): T | null {
+  if (!record) return null;
+  for (const key of poolLookupKeys(pool)) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) return record[key] ?? null;
+  }
+  return null;
+}
+
+function hasPoolKey(record: Record<string, unknown> | undefined | null, pool: string): boolean {
+  if (!record) return false;
+  return poolLookupKeys(pool).some((key) => Object.prototype.hasOwnProperty.call(record, key));
+}
+
+function canonicalPoolId(id: string): string {
+  return LEGACY_POOL_ALIASES[id] ?? id;
+}
 
 export const DEFAULT_RESOURCE_GATE_CONFIG: ResourceGateConfig = Object.freeze({
   maxConcurrentProcesses: 4,
@@ -501,8 +537,14 @@ export function planQuotaFanout(
   const strictV1Mode = opts.quotaPolicies !== undefined;
 
   const getObs = (pool: string): PoolObservation | null => {
-    if (opts.observationSource) return opts.observationSource.getObservation(pool);
-    return opts.observations?.[pool] ?? null;
+    if (opts.observationSource) {
+      for (const key of poolLookupKeys(pool)) {
+        const found = opts.observationSource.getObservation(key);
+        if (found) return found;
+      }
+      return null;
+    }
+    return lookupByPool(opts.observations, pool);
   };
 
   const decisions: PoolDecision[] = [];
@@ -537,8 +579,8 @@ export function planQuotaFanout(
     if (opts.quotaPolicies !== undefined) {
       // Strict v1 mode: all registry candidates must have an explicit, matching
       // policy. A missing/invalid policy or quota observation fails closed.
-      const hasPolicy = Object.prototype.hasOwnProperty.call(opts.quotaPolicies, policy.pool);
-      const rawQuotaPolicy = hasPolicy ? opts.quotaPolicies[policy.pool] : null;
+      const hasPolicy = hasPoolKey(opts.quotaPolicies, policy.pool);
+      const rawQuotaPolicy = hasPolicy ? lookupByPool(opts.quotaPolicies, policy.pool) : null;
       const validatedPolicy = hasPolicy ? validateQuotaPolicy(rawQuotaPolicy) : null;
 
       if (!hasPolicy) {
@@ -547,15 +589,13 @@ export function planQuotaFanout(
       } else if (!validatedPolicy?.valid || !validatedPolicy.value) {
         reasons.push("policy_invalid");
         notes.push(...(validatedPolicy?.errors ?? ["policy could not be validated"]));
-      } else if (validatedPolicy.value.pool_id !== policy.pool) {
+      } else if (canonicalPoolId(validatedPolicy.value.pool_id) !== policy.pool) {
         reasons.push("quota_policy_pool_mismatch");
         notes.push(`policy.pool_id must match registry pool "${policy.pool}"`);
       } else {
         const eligibility = evaluateQuotaEligibility(
           validatedPolicy.value,
-          Object.prototype.hasOwnProperty.call(opts.quotaObservations ?? {}, policy.pool)
-            ? opts.quotaObservations?.[policy.pool] ?? null
-            : null,
+          lookupByPool(opts.quotaObservations, policy.pool),
           {
             nowMs,
             billingAllowed: !(
@@ -566,7 +606,7 @@ export function planQuotaFanout(
             executorAvailable:
               availableExecutors === null || availableExecutors.has(policy.executor),
             cooldownUntil: strictV1Mode
-              ? opts.cooldownStates?.[policy.pool] ?? null
+              ? lookupByPool(opts.cooldownStates, policy.pool)
               : obs?.cooldownUntil ?? null,
           }
         );

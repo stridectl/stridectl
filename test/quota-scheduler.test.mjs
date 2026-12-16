@@ -129,7 +129,7 @@ test("4. Reset timing is evidence, not an allocation priority", async () => {
         }
       }
     });
-    assert.equal(plan.assignments[0].pool, "opencode-console-nvidia");
+    assert.equal(plan.assignments[0].pool, "nvidia-opencode");
     assert.equal(plan.assignments[0].verdict, "rate_limit_only");
   `);
 });
@@ -175,12 +175,12 @@ test("7. Repeated calls do not throttle an available pool", async () => {
 
 test("8. Monthly-labelled pool joins whenever provider quota remains", async () => {
   await runTs(PRELUDE + "\n" +
-    'const policies = [DEFAULT_FREE_POOL_REGISTRY.find((p) => p.pool === "opencode-tidepool-free")];\n' +
-    'const plan = planQuotaFanout(wl(1), { policies, hostTelemetry: OK_TEL, nowMs: NOW, observations: { "opencode-tidepool-free": { pool: "opencode-tidepool-free", remainingPct: 3, resetAt: null, cooldownUntil: null, callsIn5hWindow: 0, observedAt: new Date(NOW).toISOString(), source: "provider" } } });\n' +
-    'assert.equal(plan.assignments.length, 1);\nassert.equal(plan.assignments[0].pool, "opencode-tidepool-free");\nassert.equal(plan.decisions[0].admitted, true);\nassert.ok(plan.decisions[0].evidence.resetAt);');
+    'const policies = [DEFAULT_FREE_POOL_REGISTRY.find((p) => p.pool === "opencode-opencode")];\n' +
+    'const plan = planQuotaFanout(wl(1), { policies, hostTelemetry: OK_TEL, nowMs: NOW, observations: { "opencode-opencode": { pool: "opencode-opencode", remainingPct: 3, resetAt: null, cooldownUntil: null, callsIn5hWindow: 0, observedAt: new Date(NOW).toISOString(), source: "provider" } } });\n' +
+    'assert.equal(plan.assignments.length, 1);\nassert.equal(plan.assignments[0].pool, "opencode-opencode");\nassert.equal(plan.decisions[0].admitted, true);\nassert.ok(plan.decisions[0].evidence.resetAt);');
 });
 
-test("9. Reset timezone derives next America/Los_Angeles midnight for gemini-api-key", async () => {
+test("9. Reset timezone derives next America/Los_Angeles midnight for gemini-api", async () => {
   await runTs(`${PRELUDE}
     const reset = resolveNextResetAt("daily", NOW, "America/Los_Angeles");
     assert.ok(reset && reset.endsWith("T08:00:00.000Z"), \`expected LA midnight in PST (08:00Z), got \${reset}\`);
