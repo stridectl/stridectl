@@ -50,10 +50,14 @@ export function getSessionsDir(homeDir = homedir()): string {
   return join(homeDir, ".stridectl", "sessions");
 }
 
-function sessionFilePath(sessionId: string, homeDir = homedir()): string {
+export function assertValidSessionId(sessionId: string): void {
   if (!/^[a-zA-Z0-9._-]{1,64}$/.test(sessionId)) {
     throw new Error(`invalid_session_id:${sessionId}`);
   }
+}
+
+function sessionFilePath(sessionId: string, homeDir = homedir()): string {
+  assertValidSessionId(sessionId);
   return join(getSessionsDir(homeDir), `${sessionId}.json`);
 }
 

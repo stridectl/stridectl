@@ -18,6 +18,7 @@ import {
   type PruneSessionsResult,
   type SessionRecord,
   type SessionTelemetrySummary,
+  assertValidSessionId,
 } from "./sessions.js";
 import { ConversationStore } from "./storage.js";
 
@@ -79,6 +80,9 @@ export class SessionContextManager {
   ): Promise<SessionContext> {
     await this.ensureStore();
     const sessionId = options.sessionId ?? `ctx-${randomUUID().slice(0, 12)}`;
+    // Validate before any conversation/meta write so invalid ids (e.g. an
+    // mpw compositeKey passed as a sessionId) fail closed with no orphans.
+    assertValidSessionId(sessionId);
     const projectId = options.projectId ?? deriveProjectId(workspace);
     const nowIso = new Date(this.nowMs()).toISOString();
 
