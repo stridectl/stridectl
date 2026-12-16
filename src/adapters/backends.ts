@@ -13,6 +13,8 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
+import { join as pathJoin } from "node:path";
+import { hasStoredKeyForEnvVar } from "../team/keys.js";
 import { delimiter, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -434,13 +436,34 @@ export function createBackendAdapter(
         .filter((c) => c.exists)
         .map((c) => c.label);
 
+      // Effective provenance: the legacy spawn path injects BYOK keystore
+      // values over process env, so a stored key wins over a native env hit.
+      const keystoreBase = pathJoin(home, ".stridectl");
+      const keystoreHits = (
+        await Promise.all(
+          spec.envIndicators.map(async (key) =>
+            (await hasStoredKeyForEnvVar(key, keystoreBase)) ? key : null
+          )
+        )
+      ).filter((key): key is string => key !== null);
+
       const indicators = [...envHits, ...configHits];
       if (configHits.length > 0) {
         return {
           state: "configured",
           delegated: true,
           method: "native_config",
+          source: "config",
           indicators,
+        };
+      }
+      if (keystoreHits.length > 0) {
+        return {
+          state: "configured",
+          delegated: true,
+          method: "native_env",
+          source: "keystore",
+          indicators: [...indicators, ...keystoreHits.filter((k) => !indicators.includes(k))],
         };
       }
       if (envHits.length > 0) {
@@ -448,6 +471,7 @@ export function createBackendAdapter(
           state: "configured",
           delegated: true,
           method: "native_env",
+          source: "env",
           indicators,
         };
       }
@@ -455,6 +479,7 @@ export function createBackendAdapter(
         state: "unconfigured",
         delegated: true,
         method: "none",
+        source: "none",
         indicators: [],
       };
     },

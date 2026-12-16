@@ -31,6 +31,13 @@ export interface AuthStatus {
   delegated: true;
   /** Non-invasive signal source; never includes secret values. */
   method: "native_env" | "native_config" | "none";
+  /**
+   * Effective credential provenance. "keystore" = StrideCtl BYOK keystore
+   * (~/.stridectl/keys.json) supplies the value at spawn instead of the
+   * process env — doctor must not claim native delegation for those.
+   * Optional for backward compat with older adapter results.
+   */
+  source?: "keystore" | "env" | "config" | "none";
   /** Names of detected env vars or config files (never their contents). */
   indicators: string[];
 }

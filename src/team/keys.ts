@@ -55,6 +55,17 @@ export async function setProviderKey(
   await writeKeyStore(store, baseDir);
 }
 
+/** True when the BYOK keystore holds a key for the provider owning envVar. */
+export async function hasStoredKeyForEnvVar(
+  envVar: string,
+  baseDir?: string
+): Promise<boolean> {
+  const store = await readKeyStore(baseDir);
+  return VALID_PROVIDERS.some(
+    (provider) => PROVIDER_ENV_MAP[provider] === envVar && Boolean(store[provider]?.trim())
+  );
+}
+
 export async function removeProviderKey(
   provider: ProviderId,
   baseDir?: string

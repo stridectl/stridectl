@@ -41,6 +41,7 @@ export interface SafeAuthStatus {
   state: AuthStatus["state"] | "invalid";
   delegated: boolean;
   method: AuthStatus["method"] | "invalid";
+  source: "keystore" | "env" | "config" | "none" | "invalid";
   indicators: string[];
 }
 
@@ -282,6 +283,9 @@ export function verifyAuthentication(auth: AuthStatus | null): string[] {
   }
   if (!(auth.method === "native_env" || auth.method === "native_config" || auth.method === "none")) {
     violations.push("auth_method_invalid");
+  }
+  if (auth.source !== undefined && !(auth.source === "keystore" || auth.source === "env" || auth.source === "config" || auth.source === "none")) {
+    violations.push("auth_source_invalid");
   }
   if (!Array.isArray(auth.indicators) || auth.indicators.some((item) => typeof item !== "string" || !SAFE_AUTH_INDICATORS.has(item))) {
     violations.push("auth_indicators_invalid_or_unsafe");
@@ -553,12 +557,16 @@ function sanitizeAuth(auth: AuthStatus | null): SafeAuthStatus | null {
   if (!auth || typeof auth !== "object") return null;
   const validStates = ["configured", "unconfigured", "unknown"] as const;
   const validMethods = ["native_env", "native_config", "none"] as const;
+  const validSources = ["keystore", "env", "config", "none"] as const;
   const state = validStates.includes(auth.state) ? auth.state : "invalid";
   const method = validMethods.includes(auth.method) ? auth.method : "invalid";
+  const source: SafeAuthStatus["source"] =
+    auth.source && (validSources as readonly string[]).includes(auth.source) ? auth.source : "invalid";
   return {
     state,
     delegated: auth.delegated === true,
     method,
+    source,
     indicators: Array.isArray(auth.indicators)
       ? auth.indicators.filter((item) => typeof item === "string" && SAFE_AUTH_INDICATORS.has(item))
       : [],
