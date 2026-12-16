@@ -180,6 +180,11 @@ export const DEFAULT_FREE_POOL_REGISTRY: readonly PoolPolicy[] = Object.freeze([
 ]);
 
 const LEGACY_POOL_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  "opencode-console-opencode": "opencode-opencode",
+  // Deliberate divergences from the env contract (distinct bindings, do not
+  // merge): vercel-ai-gateway here is executor=vercel (direct HTTP), hence
+  // vercel-direct, not contract vercel-aider; kilo-gateway is executor=kilo,
+  // not agents kilo-pi (executor=pi).
   "opencode-console-nvidia": "nvidia-opencode",
   "opencode-console-openrouter": "openrouter-opencode",
   "opencode-console-groq": "groq-opencode",

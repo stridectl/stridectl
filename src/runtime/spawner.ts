@@ -4,8 +4,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoverEnvironment } from "./discover.js";
 import { isExecutableRegularFile, resolveOpenCodeExecutable } from "../adapters/backends.js";
+import type { BackendId } from "../adapters/contract.js";
 
-export type EngineId = "opencode" | "codex" | "goose";
+export type EngineId = BackendId;
 
 export interface EngineSpawnPlan {
   engine: EngineId;

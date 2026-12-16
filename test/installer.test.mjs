@@ -126,7 +126,7 @@ test("installTool: unknown toolId throws", async () => {
   try {
     await assert.rejects(
       installTool("unknown-tool", { baseDir, dryRun: true }),
-      { name: "TypeError" }
+      /unknown_tool:unknown-tool/
     );
   } finally {
     await rm(tempHome, { recursive: true, force: true });

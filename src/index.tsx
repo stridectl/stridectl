@@ -351,7 +351,12 @@ program
   .option("--dry-run", "Print isolated install plan without downloading packages")
   .option("--json", "Output machine-readable JSON")
   .action(async (tool: string, opts: { dryRun?: boolean; json?: boolean }) => {
-    if (!(tool in TOOL_CATALOG)) {
+    if (tool === "opencode") {
+      console.error("native_cli_installation_not_managed:opencode; install OpenCode independently and let StrideCtl discover it");
+      process.exitCode = 1;
+      return;
+    }
+    if (!Object.hasOwn(TOOL_CATALOG, tool)) {
       console.error(`Unknown tool "${tool}". Available: ${Object.keys(TOOL_CATALOG).join(", ")}`);
       process.exitCode = 1;
       return;

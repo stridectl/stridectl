@@ -37,6 +37,9 @@ export async function installTool(
     throw new Error("native_cli_installation_not_managed:opencode; install OpenCode independently and let StrideCtl discover it");
   }
   const spec = TOOL_CATALOG[toolId];
+  if (!spec) {
+    throw new Error(`unknown_tool:${toolId}; available: ${Object.keys(TOOL_CATALOG).join(", ")}`);
+  }
   const baseDir = opts.baseDir ?? join(homedir(), ".stridectl");
   const binDir = join(baseDir, "bin");
   const binPath = join(binDir, spec.binName);
