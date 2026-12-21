@@ -1,0 +1,13 @@
+{
+  "name": "@stridectl/config",
+  "version": "0.1.0-pilot.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./node": "./src/node.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

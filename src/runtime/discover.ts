@@ -22,11 +22,11 @@ async function pathExists(target: string): Promise<string | null> {
   }
 }
 
-async function probeBinary(bin: string): Promise<string | null> {
+async function probeBinary(bin: string, probeTimeoutMs: number = PROBE_TIMEOUT_MS): Promise<string | null> {
   const locator = process.platform === "win32" ? "where" : "which";
   try {
     const { stdout } = await execFileAsync(locator, [bin], {
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: probeTimeoutMs,
     });
     return stdout.split(/\r?\n/)[0]?.trim() || null;
   } catch {
@@ -34,7 +34,8 @@ async function probeBinary(bin: string): Promise<string | null> {
   }
 }
 
-export async function discoverEnvironment(): Promise<DiscoveryReport> {
+export async function discoverEnvironment(options?: { probeTimeoutMs?: number }): Promise<DiscoveryReport> {
+  const probeTimeoutMs = options?.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
   const home = homedir();
   const nvmDir = process.env.NVM_DIR || join(home, ".nvm");
   const fnmDir = process.env.FNM_DIR || join(home, ".local", "share", "fnm");
@@ -44,11 +45,11 @@ export async function discoverEnvironment(): Promise<DiscoveryReport> {
     await Promise.allSettled([
       pathExists(nvmDir),
       pathExists(fnmDir),
-      probeBinary("uv"),
+      probeBinary("uv", probeTimeoutMs),
       pathExists(uvFallback),
-      probeBinary("opencode"),
-      probeBinary("goose"),
-      probeBinary("codex"),
+      probeBinary("opencode", probeTimeoutMs),
+      probeBinary("goose", probeTimeoutMs),
+      probeBinary("codex", probeTimeoutMs),
     ]);
 
   const val = <T>(res: PromiseSettledResult<T>): T | null =>

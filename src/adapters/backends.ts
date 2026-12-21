@@ -338,12 +338,13 @@ export async function isExecutableRegularFile(target: string): Promise<boolean> 
 
 async function locateInPath(
   bin: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  probeTimeoutMs: number = PROBE_TIMEOUT_MS
 ): Promise<string | null> {
   const locator = process.platform === "win32" ? "where" : "which";
   try {
     const { stdout } = await execFileAsync(locator, [bin], {
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: probeTimeoutMs,
       env,
     });
     const candidate = stdout.split(/\r?\n/)[0]?.trim() || null;
@@ -355,11 +356,12 @@ async function locateInPath(
 
 async function probeVersion(
   binaryPath: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  probeTimeoutMs: number = PROBE_TIMEOUT_MS
 ): Promise<string | null> {
   try {
     const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: probeTimeoutMs,
       env,
     });
     const firstLine = (stdout || stderr).split(/\r?\n/)[0]?.trim();
@@ -371,11 +373,12 @@ async function probeVersion(
 
 export function createBackendAdapter(
   id: BackendId,
-  options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {}
+  options: { homeDir?: string; env?: NodeJS.ProcessEnv; probeTimeoutMs?: number } = {}
 ): AIBackendAdapter {
   const spec = BACKEND_SPECS[id];
   const getHome = () => options.homeDir ?? getEnv().HOME ?? homedir();
   const getEnv = () => options.env ?? process.env;
+  const probeTimeoutMs = options.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
   const activeProcesses = new Map<string, ChildProcess>();
   const timedOutExecutions = new Set<string>();
 
@@ -397,14 +400,14 @@ export function createBackendAdapter(
       binaryPath = sandboxBin;
       source = "sandbox";
     } else {
-      const fromPath = await locateInPath(spec.binary, env);
+      const fromPath = await locateInPath(spec.binary, env, probeTimeoutMs);
       if (fromPath) {
         binaryPath = fromPath;
         source = "path";
       }
     }
 
-    const version = binaryPath ? await probeVersion(binaryPath, env) : null;
+    const version = binaryPath ? await probeVersion(binaryPath, env, probeTimeoutMs) : null;
 
     return {
       id,
