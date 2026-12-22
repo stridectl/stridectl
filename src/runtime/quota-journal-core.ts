@@ -203,3 +203,88 @@ export function requireIdentifierForJournal(
     fail(`Journal ${field} is invalid`);
   }
 }
+
+
+/** Accumulated journal replay state (maps are mutated by :func:`applyJournalEvent`). */
+export interface ReplayState {
+  cursor: QuotaCursorV1;
+  claims: Map<string, ClaimCommittedEventV1>;
+  outcomes: Map<string, QuotaDispatchOutcome>;
+  history: Map<number, QuotaCursorV1>;
+  eventCount: number;
+}
+
+/** Empty replay state: generation 0 cursor with its history snapshot. */
+export function initialReplayState(): ReplayState {
+  const cursor = defaultCursor();
+  return {
+    cursor,
+    claims: new Map(),
+    outcomes: new Map(),
+    history: new Map([[0, structuredClone(cursor)]]),
+    eventCount: 0,
+  };
+}
+
+/**
+ * Apply one validated journal event to the replay state.
+ *
+ * Mutates and returns ``state`` (matching the historical accumulation) and
+ * throws :class:`QuotaJournalError` on dispatch conflicts or generation gaps.
+ */
+export function applyJournalEvent(
+  state: ReplayState,
+  event: QuotaDispatchJournalEventV1
+): ReplayState {
+  const { cursor, claims, outcomes, history } = state;
+  if (event.event === "CLAIM_COMMITTED") {
+    if (claims.has(event.dispatch_id)) {
+      const previous = claims.get(event.dispatch_id)!;
+      throw new QuotaJournalError("journal_dispatch_conflict", "Journal repeats a committed dispatch ID", {
+        dispatch_id: event.dispatch_id,
+        first_pool_id: previous.pool_id,
+        repeated_pool_id: event.pool_id,
+      });
+    }
+    if (event.previous_generation !== cursor.generation ||
+      event.next_generation !== cursor.generation + 1) {
+      throw new QuotaJournalError(
+        "journal_generation_mismatch",
+        "Journal claim generations are not a contiguous monotonic sequence",
+        {
+          dispatch_id: event.dispatch_id,
+          expected_previous_generation: cursor.generation,
+          actual_previous_generation: event.previous_generation,
+          actual_next_generation: event.next_generation,
+        }
+      );
+    }
+    claims.set(event.dispatch_id, event);
+    cursor.schema_version = 1;
+    cursor.last_pool = event.pool_id;
+    cursor.generation = event.next_generation;
+    cursor.last_dispatch_id = event.dispatch_id;
+    cursor.updated_at = event.timestamp;
+    history.set(cursor.generation, structuredClone(cursor));
+    return state;
+  }
+
+  const claim = claims.get(event.dispatch_id);
+  if (!claim || claim.pool_id !== event.pool_id) {
+    throw new QuotaJournalError("journal_dispatch_conflict", "Outcome references an unknown dispatch or different pool", {
+      dispatch_id: event.dispatch_id,
+      pool_id: event.pool_id,
+    });
+  }
+  const prior = outcomes.get(event.dispatch_id) ?? null;
+  if (prior === event.outcome) return state;
+  if (prior === "confirmed" || prior === "failed") {
+    throw new QuotaJournalError("journal_dispatch_conflict", "A terminal dispatch outcome cannot be changed", {
+      dispatch_id: event.dispatch_id,
+      prior_outcome: prior,
+      attempted_outcome: event.outcome,
+    });
+  }
+  outcomes.set(event.dispatch_id, event.outcome);
+  return state;
+}
