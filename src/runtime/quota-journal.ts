@@ -34,8 +34,11 @@ import {
   type QuotaCursorV1,
   type QuotaDispatchJournalEventV1,
   type QuotaDispatchOutcome,
+  type LockOwner,
   type QuotaJournalErrorCode,
   type ReplayState,
+  quotaSchedulerStateDirectory,
+  validateLockOwnerRecord,
 } from "./quota-journal-core.js";
 
 export {
@@ -117,11 +120,7 @@ const JOURNAL_FILE = "dispatch-journal.jsonl";
 const LOCK_DIR = "scheduler.lock";
 
 export function getQuotaSchedulerStateDirectory(homeDir?: string): string {
-  const home = homeDir ?? process.env.HOME ?? process.env.USERPROFILE;
-  if (!home) {
-    throw new QuotaJournalError("invalid_input", "Unable to resolve a home directory; provide stateDir explicitly");
-  }
-  return join(home, ".stridectl", "quota-scheduler");
+  return quotaSchedulerStateDirectory(homeDir ?? process.env.HOME ?? process.env.USERPROFILE);
 }
 
 function resolveStateDir(options: QuotaJournalOptions): string {
@@ -242,13 +241,6 @@ async function appendJournalEvent(
   await syncDirectory(stateDir);
 }
 
-interface LockOwner {
-  pid: number;
-  host: string;
-  token: string;
-  acquired_at: string;
-}
-
 function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -266,15 +258,7 @@ async function readLockOwner(lockPath: string): Promise<LockOwner | null> {
     }
     const raw = await readFile(join(lockPath, "owner.json"), "utf8");
     const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) ||
-      !Number.isSafeInteger(value.pid) ||
-      (value.pid as number) < 1 ||
-      typeof value.host !== "string" ||
-      typeof value.token !== "string" ||
-      !isoTimestamp(value.acquired_at)) {
-      throw new QuotaJournalError("lock_owner_unknown", "Scheduler lock owner record is malformed");
-    }
-    return value as unknown as LockOwner;
+    return validateLockOwnerRecord(value);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     if (error instanceof QuotaJournalError) throw error;

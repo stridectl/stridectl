@@ -1,3 +1,4 @@
+import { join } from "node:path";
 /**
  * Pure quota-journal algebra (STRIDECTL-QUOTA-JOURNAL-CORE-001).
  *
@@ -287,4 +288,34 @@ export function applyJournalEvent(
   }
   outcomes.set(event.dispatch_id, event.outcome);
   return state;
+}
+
+
+/** Scheduler lock owner record (owner.json inside the lock directory). */
+export interface LockOwner {
+  pid: number;
+  host: string;
+  token: string;
+  acquired_at: string;
+}
+
+/** Canonical quota-scheduler state directory for a resolved home directory. */
+export function quotaSchedulerStateDirectory(home: string | undefined): string {
+  if (!home) {
+    throw new QuotaJournalError("invalid_input", "Unable to resolve a home directory; provide stateDir explicitly");
+  }
+  return join(home, ".stridectl", "quota-scheduler");
+}
+
+/** Validate a parsed lock owner record; malformed values fail closed. */
+export function validateLockOwnerRecord(value: unknown): LockOwner {
+  if (!isRecord(value) ||
+    !Number.isSafeInteger(value.pid) ||
+    (value.pid as number) < 1 ||
+    typeof value.host !== "string" ||
+    typeof value.token !== "string" ||
+    !isoTimestamp(value.acquired_at)) {
+    throw new QuotaJournalError("lock_owner_unknown", "Scheduler lock owner record is malformed");
+  }
+  return value as unknown as LockOwner;
 }
