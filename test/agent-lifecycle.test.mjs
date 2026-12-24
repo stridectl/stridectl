@@ -3,6 +3,141 @@ import assert from "node:assert/strict";
 import { AgentLifecycleManager, handleAgentCli } from "../src/runtime/agent-lifecycle.ts";
 import { EventBus } from "../src/runtime/bus.ts";
 import { AgentRegistry } from "../src/runtime/registry.ts";
+import {
+  buildInternalAgent,
+  buildLogEntry,
+  buildSpawnRegistryEntry,
+  buildTransitionRegistryEntry,
+  classifyAgentCliError,
+  evaluateTransition,
+  filterManagedAgents,
+  formatAgentListLine,
+  formatAgentLogLine,
+  formatLifecycleAgent,
+  formatSpawnedAgent,
+  InvalidSpawnSpecError,
+  AgentNotFoundError,
+  InvalidStateTransitionError,
+  parseListArgs,
+  parseLogsArgs,
+  parseSpawnArgs,
+  recentLogs,
+  registryStatusForState,
+  resolveSpawnAgentId,
+  toManagedAgent,
+  validateSpawnSpec,
+} from "../src/runtime/agent-lifecycle-core.ts";
+
+test("STRIDECTL-LIFECYCLE-CORE-001: spawn validation and identity are pure", () => {
+  assert.throws(() => validateSpawnSpec({ name: "", role: "r" }), InvalidSpawnSpecError);
+  assert.throws(() => validateSpawnSpec({ name: "n", role: "  " }), /invalid_spawn_spec:role:/);
+  assert.throws(() => validateSpawnSpec({ name: "n", role: "r", capabilities: "x" }), /invalid_spawn_spec:capabilities:/);
+  assert.throws(() => validateSpawnSpec({ name: "n", role: "r", metadata: null }), /invalid_spawn_spec:metadata:/);
+  validateSpawnSpec({ name: "n", role: "r", capabilities: [], metadata: {} });
+
+  assert.equal(resolveSpawnAgentId({ name: "n", role: "r", id: " given " }, [], "gen"), "given");
+  assert.equal(resolveSpawnAgentId({ name: "n", role: "r" }, [], "gen"), "gen");
+  assert.equal(resolveSpawnAgentId({ name: "n", role: "r", id: "  " }, [], "gen"), "gen");
+  assert.throws(() => resolveSpawnAgentId({ name: "n", role: "r", id: "x" }, ["x"], "gen"), /already exists/);
+
+  const internal = buildInternalAgent({
+    agentId: "a1",
+    spec: { name: " Name ", role: " coder ", capabilities: [" a ", "", "b"], metadata: { k: 1 } },
+    nowIso: "T0",
+  });
+  assert.equal(internal.name, "Name");
+  assert.deepEqual(internal.capabilities, ["a", "b"]);
+  assert.equal(internal.createdAt, "T0");
+  assert.deepEqual(internal.logs, []);
+  internal.metadata.k = 2;
+  const managed = toManagedAgent(internal);
+  assert.equal("logs" in managed, false);
+  assert.equal(managed.id, "a1");
+});
+
+test("STRIDECTL-LIFECYCLE-CORE-001: transition guards encode historical rules", () => {
+  assert.deepEqual(evaluateTransition({ currentState: undefined, toState: "paused" }), { kind: "not_found" });
+  assert.deepEqual(
+    evaluateTransition({ currentState: "terminated", toState: "running" }),
+    { kind: "invalid", fromState: "terminated", toState: "running" }
+  );
+  assert.deepEqual(evaluateTransition({ currentState: "terminated", toState: "terminated" }), { kind: "idempotent" });
+  // Same-state non-terminated still applies (historical fall-through).
+  assert.deepEqual(
+    evaluateTransition({ currentState: "running", toState: "running" }),
+    { kind: "apply", fromState: "running", toState: "running" }
+  );
+  assert.deepEqual(
+    evaluateTransition({ currentState: "paused", toState: "paused", requiredFrom: "running" }),
+    { kind: "invalid", fromState: "paused", toState: "paused" }
+  );
+  assert.deepEqual(
+    evaluateTransition({ currentState: "running", toState: "paused", requiredFrom: "running" }),
+    { kind: "apply", fromState: "running", toState: "paused" }
+  );
+  assert.equal(registryStatusForState("running"), "running");
+  assert.equal(registryStatusForState("paused"), "paused");
+  assert.equal(registryStatusForState("terminated"), "terminated");
+
+  const entry = buildSpawnRegistryEntry(buildInternalAgent({
+    agentId: "a9", spec: { name: "N", role: "R", metadata: { x: 1 } }, nowIso: "T",
+  }));
+  assert.equal(entry.agentId, "a9");
+  assert.equal(entry.backendId, "opencode");
+  assert.deepEqual(entry.metadata, { x: 1, name: "N", role: "R" });
+  const transitioned = buildTransitionRegistryEntry(
+    { status: "running", metadata: { a: 1 } },
+    { metadata: { b: 2 } },
+    "paused"
+  );
+  assert.equal(transitioned.status, "paused");
+  assert.deepEqual(transitioned.metadata, { a: 1, b: 2 });
+});
+
+test("STRIDECTL-LIFECYCLE-CORE-001: log/list decisions and CLI parsing are pure", () => {
+  const e1 = buildLogEntry({ agentId: "a", level: "info", event: "spawn", timestampIso: "T1" });
+  const e2 = buildLogEntry({ agentId: "a", level: "warn", event: "pause", detail: { x: 1 }, timestampIso: "T2" });
+  assert.deepEqual(recentLogs([e1, e2]), [e2, e1]);
+  assert.deepEqual(recentLogs([e1, e2], 1), [e2]);
+  assert.deepEqual(recentLogs([e1, e2], 0), [e2, e1]);
+
+  const agents = [
+    buildInternalAgent({ agentId: "1", spec: { name: "A", role: "coder" }, nowIso: "T" }),
+    buildInternalAgent({ agentId: "2", spec: { name: "B", role: "reviewer" }, nowIso: "T" }),
+  ];
+  assert.equal(filterManagedAgents(agents).length, 2);
+  assert.equal(filterManagedAgents(agents, { role: "coder" })[0].id, "1");
+  assert.equal(filterManagedAgents(agents, { state: "paused" }).length, 0);
+
+  assert.deepEqual(parseListArgs(["--state", "running", "--json"]), {
+    ok: true, filter: { state: "running" }, jsonOutput: true,
+  });
+  assert.equal(parseListArgs(["--state", "bogus"]).ok, false);
+  assert.equal(parseListArgs(["--bogus"]).result.output, 'Error: unknown option "--bogus" for list');
+  assert.deepEqual(parseSpawnArgs(["--name", "N", "--role", "R", "--cap", "a", "--cap", "b"]), {
+    ok: true, spec: { name: "N", role: "R", capabilities: ["a", "b"] },
+  });
+  assert.equal(parseSpawnArgs(["--role", "R"]).result.output, "Error: --name is required for spawn");
+  assert.equal(parseSpawnArgs(["--name", "N"]).result.output, "Error: --role is required for spawn");
+  assert.deepEqual(parseLogsArgs(["a1", "--limit", "3"]), { ok: true, agentId: "a1", limit: 3, jsonOutput: false });
+  assert.equal(parseLogsArgs([]).ok, false);
+  assert.equal(parseLogsArgs(["a1", "--limit", "0"]).result.output, "Error: --limit must be a positive integer");
+  assert.equal(parseLogsArgs(["a1", "--limit", "x"]).ok, false);
+
+  const managed = toManagedAgent(agents[0]);
+  assert.equal(formatAgentListLine(managed), "1  A  coder  running  -");
+  assert.equal(formatAgentLogLine(e2), '[T2] WARN pause {"x":1}');
+  assert.equal(formatLifecycleAgent("Paused", managed).output, "Paused agent: 1 (A, running)");
+  assert.equal(formatSpawnedAgent(managed).output, "Spawned agent: 1 (A, coder, running)");
+
+  assert.deepEqual(classifyAgentCliError(new AgentNotFoundError("z")), {
+    exitCode: 1, output: "Error: agent not found: z",
+  });
+  assert.equal(classifyAgentCliError(new InvalidStateTransitionError("z", "paused", "running")).exitCode, 1);
+  assert.equal(classifyAgentCliError(new InvalidSpawnSpecError("name", "must be a non-empty string")).exitCode, 2);
+  assert.deepEqual(classifyAgentCliError(new Error("boom")), { exitCode: 1, output: "Error: boom" });
+  assert.deepEqual(classifyAgentCliError("str"), { exitCode: 1, output: "Error: str" });
+});
 
 test("MAH-010: spawnAgent creates agent in running state with logs", () => {
   const manager = new AgentLifecycleManager();
