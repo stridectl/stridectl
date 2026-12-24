@@ -21,40 +21,23 @@ import {
   assertValidSessionId,
 } from "./sessions.js";
 import { ConversationStore } from "./storage.js";
+import {
+  assembleSessionContext,
+  buildCreatedContext,
+  buildInitialSessionRecord,
+  contextEntryExpiry,
+  contextMatchesProject,
+  contextMetaKey,
+  deriveProjectId,
+  evaluateContextEntry,
+  projectStatusFromRecord,
+  visibleContextEntries,
+  type ContextEntry,
+  type ContextStatus,
+  type SessionContext,
+} from "./context-core.js";
 
-export type ContextStatus = "active" | "idle" | "expired" | "archived" | "reconstructed";
-
-export interface SessionContext {
-  sessionId: string;
-  projectId: string;
-  workspace: string;
-  backendId: BackendId;
-  status: ContextStatus;
-  conversationId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  lastActivityAt: string;
-  expiresAt: string | null;
-  telemetry: SessionTelemetrySummary;
-  eventCount: number;
-}
-
-export interface ContextManagerOptions {
-  homeDir?: string;
-  defaultIdleTtlMs?: number;
-  nowMs?: () => number;
-}
-
-function deriveProjectId(workspace: string): string {
-  const cleaned = String(workspace || "default").trim();
-  return cleaned || "default";
-}
-
-function projectStatusFromRecord(rec: SessionRecord, expiredMeta: string | null): ContextStatus {
-  if (expiredMeta) return "expired";
-  if (rec.status === "running") return "active";
-  return "idle";
-}
+export type { ContextStatus, SessionContext } from "./context-core.js";
 
 export class SessionContextManager {
   private readonly homeDir: string;
@@ -92,36 +75,17 @@ export class SessionContextManager {
       updatedAt: nowIso,
       metadata: { projectId, workspace, backendId },
     });
-    await this.store.setSessionMeta(`ctx:${sessionId}:projectId`, projectId);
-    await this.store.setSessionMeta(`ctx:${sessionId}:lastActivityAt`, nowIso);
+    await this.store.setSessionMeta(contextMetaKey(sessionId, "projectId"), projectId);
+    await this.store.setSessionMeta(contextMetaKey(sessionId, "lastActivityAt"), nowIso);
 
-    const record: SessionRecord = {
-      sessionId,
-      backendId,
-      workspace,
-      status: "running",
-      pid: process.pid,
-      startedAt: nowIso,
-      endedAt: null,
-      eventCount: 0,
-      telemetry: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-    };
+    const record: SessionRecord = buildInitialSessionRecord({
+      sessionId, backendId, workspace, pid: process.pid, nowIso,
+    });
     await saveSessionRecord(record, this.homeDir);
 
-    return {
-      sessionId,
-      projectId,
-      workspace,
-      backendId,
-      status: "active",
-      conversationId: sessionId,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      lastActivityAt: nowIso,
-      expiresAt: null,
-      telemetry: record.telemetry,
-      eventCount: 0,
-    };
+    return buildCreatedContext({
+      sessionId, projectId, workspace, backendId, nowIso, telemetry: record.telemetry,
+    });
   }
 
   async getContext(sessionId: string): Promise<SessionContext | null> {
@@ -129,31 +93,27 @@ export class SessionContextManager {
     const rec = await getSessionRecord(sessionId, this.homeDir);
     if (!rec) return null;
     const conv = await this.store.getConversation(sessionId);
-    const storedProjectId = await this.store.getSessionMeta(`ctx:${sessionId}:projectId`);
-    const lastActivityAt = (await this.store.getSessionMeta(`ctx:${sessionId}:lastActivityAt`)) ?? rec.startedAt;
-    const expiresAt = await this.store.getSessionMeta(`ctx:${sessionId}:expiresAt`);
+    const storedProjectId = await this.store.getSessionMeta(contextMetaKey(sessionId, "projectId"));
+    const lastActivityAt = (await this.store.getSessionMeta(contextMetaKey(sessionId, "lastActivityAt"))) ?? rec.startedAt;
+    const expiresAt = await this.store.getSessionMeta(contextMetaKey(sessionId, "expiresAt"));
 
-    return {
-      sessionId: rec.sessionId,
-      projectId: storedProjectId ?? deriveProjectId(rec.workspace),
-      workspace: rec.workspace,
-      backendId: rec.backendId,
-      status: projectStatusFromRecord(rec, expiresAt),
+    return assembleSessionContext({
+      rec,
       conversationId: conv ? conv.id : null,
-      createdAt: rec.startedAt,
-      updatedAt: conv?.updatedAt ?? lastActivityAt,
+      conversationUpdatedAt: conv?.updatedAt ?? null,
+      storedProjectId,
       lastActivityAt,
       expiresAt,
-      telemetry: rec.telemetry,
+      status: projectStatusFromRecord(rec, expiresAt),
       eventCount: conv ? conv.messageCount : rec.eventCount,
-    };
+    });
   }
 
   async resumeContext(sessionId: string): Promise<SessionContext> {
     const existing = await this.getContext(sessionId);
     if (!existing) throw new Error(`session_not_found:${sessionId}`);
     const nowIso = new Date(this.nowMs()).toISOString();
-    await this.store.setSessionMeta(`ctx:${sessionId}:lastActivityAt`, nowIso);
+    await this.store.setSessionMeta(contextMetaKey(sessionId, "lastActivityAt"), nowIso);
     const rec = await getSessionRecord(sessionId, this.homeDir);
     if (rec && rec.status !== "running") {
       await saveSessionRecord({ ...rec, status: "running", endedAt: null, pid: process.pid }, this.homeDir);
@@ -172,31 +132,27 @@ export class SessionContextManager {
     if (!rec) throw new Error(`session_not_found:${sessionId}`);
     const conv = await this.store.getConversation(sessionId);
     const messages = conv ? await this.store.getMessages(conv.id) : [];
-    const storedProjectId = await this.store.getSessionMeta(`ctx:${sessionId}:projectId`);
-    const lastActivityAt = (await this.store.getSessionMeta(`ctx:${sessionId}:lastActivityAt`)) ?? rec.startedAt;
-    const expiresAt = await this.store.getSessionMeta(`ctx:${sessionId}:expiresAt`);
+    const storedProjectId = await this.store.getSessionMeta(contextMetaKey(sessionId, "projectId"));
+    const lastActivityAt = (await this.store.getSessionMeta(contextMetaKey(sessionId, "lastActivityAt"))) ?? rec.startedAt;
+    const expiresAt = await this.store.getSessionMeta(contextMetaKey(sessionId, "expiresAt"));
 
-    return {
-      sessionId: rec.sessionId,
-      projectId: storedProjectId ?? deriveProjectId(rec.workspace),
-      workspace: rec.workspace,
-      backendId: rec.backendId,
-      status: "reconstructed",
+    return assembleSessionContext({
+      rec,
       conversationId: conv ? conv.id : null,
-      createdAt: rec.startedAt,
-      updatedAt: conv?.updatedAt ?? lastActivityAt,
+      conversationUpdatedAt: conv?.updatedAt ?? null,
+      storedProjectId,
       lastActivityAt,
       expiresAt,
-      telemetry: rec.telemetry,
+      status: "reconstructed",
       eventCount: conv ? messages.length : rec.eventCount,
-    };
+    });
   }
 
   async expireContext(sessionId: string): Promise<SessionContext> {
     const existing = await this.getContext(sessionId);
     if (!existing) throw new Error(`session_not_found:${sessionId}`);
     const nowIso = new Date(this.nowMs()).toISOString();
-    await this.store.setSessionMeta(`ctx:${sessionId}:expiresAt`, nowIso);
+    await this.store.setSessionMeta(contextMetaKey(sessionId, "expiresAt"), nowIso);
     const rec = await getSessionRecord(sessionId, this.homeDir);
     if (rec) {
       await saveSessionRecord({ ...rec, status: "completed", endedAt: nowIso }, this.homeDir);
@@ -216,7 +172,7 @@ export class SessionContextManager {
     for (const rec of records) {
       const ctx = await this.getContext(rec.sessionId);
       if (!ctx) continue;
-      if (projectId && ctx.projectId !== projectId) continue;
+      if (!contextMatchesProject(ctx, projectId)) continue;
       contexts.push(ctx);
     }
     return contexts;
@@ -243,11 +199,6 @@ export class SessionContextManager {
 export interface ContextStoreOptions {
   /** Optional injectable clock for deterministic TTL testing. Returns current time in milliseconds. */
   now?: () => number;
-}
-
-interface ContextEntry {
-  value: unknown;
-  expiresAt: number | null; // null = no expiry
 }
 
 /**
@@ -278,8 +229,7 @@ export class ContextStore {
       throw new Error("invalid_key: key must be a non-empty string");
     }
 
-    const now = this.now();
-    const expiresAt = typeof ttlMs === "number" && ttlMs > 0 ? now + ttlMs : null;
+    const expiresAt = contextEntryExpiry(this.now(), ttlMs);
 
     this.store.set(key, { value, expiresAt });
   }
@@ -295,8 +245,7 @@ export class ContextStore {
       return undefined;
     }
 
-    const now = this.now();
-    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+    if (evaluateContextEntry(entry, this.now()).expired) {
       this.store.delete(key);
       return undefined;
     }
@@ -324,8 +273,7 @@ export class ContextStore {
       return false;
     }
 
-    const now = this.now();
-    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+    if (evaluateContextEntry(entry, this.now()).expired) {
       this.store.delete(key);
       return false;
     }
@@ -338,19 +286,11 @@ export class ContextStore {
    * @returns Object containing all valid (non-expired) entries
    */
   snapshot(): Record<string, unknown> {
-    const now = this.now();
-    const result: Record<string, unknown> = {};
-
-    for (const [key, entry] of this.store.entries()) {
-      if (entry.expiresAt === null || entry.expiresAt > now) {
-        result[key] = entry.value;
-      } else {
-        // Clean up expired entry
-        this.store.delete(key);
-      }
+    const { snapshot, evictKeys } = visibleContextEntries(this.store.entries(), this.now());
+    for (const key of evictKeys) {
+      this.store.delete(key);
     }
-
-    return result;
+    return snapshot;
   }
 
   /**

@@ -1,6 +1,105 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ContextStore } from "../src/runtime/context.ts";
+import {
+  assembleSessionContext,
+  buildCreatedContext,
+  buildInitialSessionRecord,
+  contextEntryExpiry,
+  contextMatchesProject,
+  contextMetaKey,
+  deriveProjectId,
+  evaluateContextEntry,
+  projectStatusFromRecord,
+  resolveContextProjectId,
+  visibleContextEntries,
+} from "../src/runtime/context-core.ts";
+
+test("STRIDECTL-CONTEXT-CORE-001: project/status/meta decisions are pure", () => {
+  assert.equal(deriveProjectId("/some/workspace"), "/some/workspace");
+  assert.equal(deriveProjectId("  spaced  "), "spaced");
+  assert.equal(deriveProjectId(""), "default");
+  assert.equal(deriveProjectId("   "), "default");
+  assert.equal(resolveContextProjectId("stored", "/ws"), "stored");
+  assert.equal(resolveContextProjectId(null, "/ws"), "/ws");
+
+  const rec = { status: "running" };
+  assert.equal(projectStatusFromRecord(rec, "2026-01-01T00:00:00.000Z"), "expired");
+  assert.equal(projectStatusFromRecord(rec, null), "active");
+  assert.equal(projectStatusFromRecord({ status: "completed" }, null), "idle");
+
+  assert.equal(contextMetaKey("ses1", "projectId"), "ctx:ses1:projectId");
+  assert.equal(contextMetaKey("ses1", "expiresAt"), "ctx:ses1:expiresAt");
+});
+
+test("STRIDECTL-CONTEXT-CORE-001: record/context shaping is pure", () => {
+  const telemetry = { inputTokens: 1, outputTokens: 2, costUsd: 0.5 };
+  const record = buildInitialSessionRecord({
+    sessionId: "s1", backendId: "opencode", workspace: "/ws", pid: 4242, nowIso: "T0",
+  });
+  assert.equal(record.status, "running");
+  assert.equal(record.startedAt, "T0");
+  assert.equal(record.endedAt, null);
+  assert.deepEqual(record.telemetry, { inputTokens: 0, outputTokens: 0, costUsd: 0 });
+
+  const created = buildCreatedContext({
+    sessionId: "s1", projectId: "/ws", workspace: "/ws", backendId: "opencode",
+    nowIso: "T0", telemetry,
+  });
+  assert.equal(created.status, "active");
+  assert.equal(created.conversationId, "s1");
+  assert.equal(created.expiresAt, null);
+  assert.equal(created.eventCount, 0);
+
+  const assembled = assembleSessionContext({
+    rec: { ...record, telemetry },
+    conversationId: null,
+    conversationUpdatedAt: null,
+    storedProjectId: null,
+    lastActivityAt: "TA",
+    expiresAt: null,
+    status: "reconstructed",
+    eventCount: 7,
+  });
+  assert.equal(assembled.projectId, "/ws");
+  assert.equal(assembled.updatedAt, "TA");
+  assert.equal(assembled.eventCount, 7);
+  assert.equal(assembled.status, "reconstructed");
+  assert.equal(
+    assembleSessionContext({
+      rec: record, conversationId: "c1", conversationUpdatedAt: "TC",
+      storedProjectId: "proj", lastActivityAt: "TA", expiresAt: "TE",
+      status: "active", eventCount: 3,
+    }).updatedAt,
+    "TC"
+  );
+  assert.equal(contextMatchesProject(created), true);
+  assert.equal(contextMatchesProject(created, "/ws"), true);
+  assert.equal(contextMatchesProject(created, "other"), false);
+});
+
+test("STRIDECTL-CONTEXT-CORE-001: TTL expiry decisions are pure", () => {
+  assert.equal(contextEntryExpiry(1000, 500), 1500);
+  assert.equal(contextEntryExpiry(1000, 0), null);
+  assert.equal(contextEntryExpiry(1000, -5), null);
+  assert.equal(contextEntryExpiry(1000, undefined), null);
+  assert.equal(contextEntryExpiry(1000, "500"), null);
+
+  assert.deepEqual(evaluateContextEntry({ value: 1, expiresAt: null }, 1000), { present: true, expired: false });
+  assert.deepEqual(evaluateContextEntry({ value: 1, expiresAt: 1000 }, 1000), { present: false, expired: true });
+  assert.deepEqual(evaluateContextEntry({ value: 1, expiresAt: 1001 }, 1000), { present: true, expired: false });
+
+  const { snapshot, evictKeys } = visibleContextEntries(
+    new Map([
+      ["a", { value: 1, expiresAt: null }],
+      ["b", { value: 2, expiresAt: 500 }],
+      ["c", { value: 3, expiresAt: 5000 }],
+    ]).entries(),
+    1000
+  );
+  assert.deepEqual(snapshot, { a: 1, c: 3 });
+  assert.deepEqual(evictKeys, ["b"]);
+});
 
 test("MAH-003: put/get/delete round-trip", () => {
   const store = new ContextStore();
