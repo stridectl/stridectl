@@ -1,6 +1,67 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { withRetry, defaultSleep, CheckpointManager, createDefaultCheckpointManager } from "../src/runtime/resilience.ts";
+import {
+  buildCheckpoint,
+  checkpointIdsFromFiles,
+  cloneCheckpoint,
+  computeRetryDelay,
+  DEFAULT_RETRY_POLICY,
+  mergeRetryPolicy,
+  missingCheckpointIds,
+  parseCheckpointFile,
+} from "../src/runtime/resilience-core.ts";
+
+test("STRIDECTL-RESILIENCE-CORE-001: retry policy merge and delay math are pure", () => {
+  assert.deepEqual(
+    (() => { const { retryable, ...rest } = mergeRetryPolicy(); return rest; })(),
+    { maxAttempts: 3, baseDelayMs: 1000, maxDelayMs: 30000, backoffFactor: 2, jitter: 0.1 }
+  );
+  assert.equal(mergeRetryPolicy({ maxAttempts: 5 }).maxAttempts, 5);
+  assert.equal(typeof mergeRetryPolicy().retryable, "function");
+  assert.equal(DEFAULT_RETRY_POLICY.baseDelayMs, 1000);
+
+  const policy = mergeRetryPolicy({ jitter: 0 });
+  assert.equal(computeRetryDelay(policy, 1, 0.5), 1000);
+  assert.equal(computeRetryDelay(policy, 2, 0.5), 2000);
+  assert.equal(computeRetryDelay(policy, 3, 0.5), 4000);
+  // cap at maxDelayMs
+  assert.equal(computeRetryDelay(policy, 10, 0.5), 30000);
+
+  const jittery = mergeRetryPolicy();
+  assert.equal(computeRetryDelay(jittery, 1, 0.5), 1000);
+  assert.equal(computeRetryDelay(jittery, 1, 1), 1100);
+  assert.equal(computeRetryDelay(jittery, 1, 0), 900);
+});
+
+test("STRIDECTL-RESILIENCE-CORE-001: checkpoint shaping, clone and file-id planning are pure", () => {
+  const fresh = buildCheckpoint({ namespace: "ns", id: "i", step: "s", data: { a: 1 }, nowIso: "T1" });
+  assert.deepEqual(fresh, {
+    id: "i", namespace: "ns", step: "s", data: { a: 1 },
+    createdAt: "T1", updatedAt: "T1", metadata: undefined,
+  });
+  const updated = buildCheckpoint({
+    namespace: "ns", id: "i", step: "s2", data: [1], metadata: { m: 1 },
+    existingCreatedAt: "T1", nowIso: "T2",
+  });
+  assert.equal(updated.createdAt, "T1");
+  assert.equal(updated.updatedAt, "T2");
+  assert.deepEqual(updated.metadata, { m: 1 });
+
+  const cloned = cloneCheckpoint(updated);
+  assert.deepEqual(cloned, updated);
+  cloned.data.push(2);
+  assert.equal(updated.data.length, 1);
+  assert.equal(cloneCheckpoint(fresh).metadata, undefined);
+
+  assert.deepEqual(checkpointIdsFromFiles(["a.json", "b.txt", "c.json"]), ["a", "c"]);
+  assert.deepEqual(missingCheckpointIds(["a"], ["a.json", "b.json", "c.txt"]), ["b"]);
+  assert.deepEqual(missingCheckpointIds([], []), []);
+
+  assert.deepEqual(parseCheckpointFile('{"id":"x"}'), { id: "x" });
+  assert.equal(parseCheckpointFile("not json"), undefined);
+  assert.equal(parseCheckpointFile(""), undefined);
+});
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

@@ -9,38 +9,18 @@
 import { homedir } from "node:os";
 import { mkdir, writeFile, readFile, rm, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import {
+  buildCheckpoint,
+  cloneCheckpoint,
+  computeRetryDelay,
+  mergeRetryPolicy,
+  missingCheckpointIds,
+  parseCheckpointFile,
+  type Checkpoint,
+  type RetryPolicy,
+} from "./resilience-core.js";
 
-/**
- * Retry policy configuration.
- */
-export interface RetryPolicy {
-  /** Maximum number of attempts (including the first). Default: 3. */
-  maxAttempts: number;
-  /** Base delay in milliseconds before first retry. Default: 1000. */
-  baseDelayMs: number;
-  /** Maximum delay cap in milliseconds. Default: 30000. */
-  maxDelayMs: number;
-  /** Multiplier applied to delay after each attempt. Default: 2. */
-  backoffFactor: number;
-  /** Jitter factor (0–1) to add randomness to delay. Default: 0.1. */
-  jitter: number;
-  /**
-   * Optional predicate to classify errors as retryable.
-   * Return true to retry, false to fail immediately.
-   * Default: retries on all errors.
-   */
-  retryable?: (err: unknown) => boolean;
-}
-
-/** Default retry policy values. */
-const DEFAULT_POLICY: RetryPolicy = {
-  maxAttempts: 3,
-  baseDelayMs: 1000,
-  maxDelayMs: 30000,
-  backoffFactor: 2,
-  jitter: 0.1,
-  retryable: () => true,
-};
+export type { Checkpoint, RetryPolicy } from "./resilience-core.js";
 
 /**
  * Sleep function type for testability.
@@ -68,7 +48,7 @@ export async function withRetry<T>(
   policy?: Partial<RetryPolicy>,
   sleepFn: SleepFn = defaultSleep
 ): Promise<T> {
-  const mergedPolicy: RetryPolicy = { ...DEFAULT_POLICY, ...policy };
+  const mergedPolicy: RetryPolicy = mergeRetryPolicy(policy);
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= mergedPolicy.maxAttempts; attempt++) {
@@ -87,42 +67,11 @@ export async function withRetry<T>(
         break;
       }
 
-      // Calculate delay with exponential backoff
-      const baseDelay = Math.min(
-        mergedPolicy.baseDelayMs * Math.pow(mergedPolicy.backoffFactor, attempt - 1),
-        mergedPolicy.maxDelayMs
-      );
-
-      // Apply jitter: delay * (1 ± jitter)
-      const jitterAmount = baseDelay * mergedPolicy.jitter;
-      const delay = baseDelay + (Math.random() * 2 - 1) * jitterAmount;
-      const clampedDelay = Math.max(0, Math.min(delay, mergedPolicy.maxDelayMs));
-
-      await sleepFn(clampedDelay);
+      await sleepFn(computeRetryDelay(mergedPolicy, attempt, Math.random()));
     }
   }
 
   throw lastError;
-}
-
-/**
- * Checkpoint data structure for agent state persistence.
- */
-export interface Checkpoint<T = unknown> {
-  /** Unique checkpoint identifier. */
-  id: string;
-  /** Logical namespace (e.g., agentId, sessionId). */
-  namespace: string;
-  /** Step or phase identifier. */
-  step: string;
-  /** Arbitrary checkpoint payload. */
-  data: T;
-  /** ISO timestamp when checkpoint was created. */
-  createdAt: string;
-  /** ISO timestamp when checkpoint was last updated. */
-  updatedAt: string;
-  /** Optional metadata bag. */
-  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -175,18 +124,17 @@ export class CheckpointManager {
     metadata?: Record<string, unknown>
   ): Promise<Checkpoint<T>> {
     const now = new Date().toISOString();
-    let existing = this.memory.get(namespace)?.get(id);
-    const createdAt = existing?.createdAt ?? now;
+    const existing = this.memory.get(namespace)?.get(id);
 
-    const checkpoint: Checkpoint<T> = {
-      id,
+    const checkpoint: Checkpoint<T> = buildCheckpoint({
       namespace,
+      id,
       step,
       data,
-      createdAt,
-      updatedAt: now,
       metadata,
-    };
+      existingCreatedAt: existing?.createdAt ?? null,
+      nowIso: now,
+    });
 
     // Update in-memory store
     if (!this.memory.has(namespace)) {
@@ -220,7 +168,8 @@ export class CheckpointManager {
 
     try {
       const content = await readFile(filePath, "utf8");
-      const checkpoint = JSON.parse(content) as Checkpoint<T>;
+      const checkpoint = parseCheckpointFile<T>(content);
+      if (!checkpoint) return undefined;
       // Cache in memory
       if (!this.memory.has(namespace)) {
         this.memory.set(namespace, new Map());
@@ -279,14 +228,9 @@ export class CheckpointManager {
         const dir = join(this.persistDir, namespace);
         try {
           const files = await readdir(dir);
-          for (const file of files) {
-            if (file.endsWith(".json")) {
-              const id = file.slice(0, -5);
-              if (!this.memory.get(namespace)?.has(id)) {
-                const cp = await this.load(namespace, id);
-                if (cp) results.push(cp);
-              }
-            }
+          for (const id of missingCheckpointIds(this.memory.get(namespace)?.keys() ?? [], files)) {
+            const cp = await this.load(namespace, id);
+            if (cp) results.push(cp);
           }
         } catch {
           // Directory may not exist
@@ -306,14 +250,9 @@ export class CheckpointManager {
             const dir = join(this.persistDir, ns);
             try {
               const files = await readdir(dir);
-              for (const file of files) {
-                if (file.endsWith(".json")) {
-                  const id = file.slice(0, -5);
-                  if (!this.memory.get(ns)?.has(id)) {
-                    const cp = await this.load(ns, id);
-                    if (cp) results.push(cp);
-                  }
-                }
+              for (const id of missingCheckpointIds(this.memory.get(ns)?.keys() ?? [], files)) {
+                const cp = await this.load(ns, id);
+                if (cp) results.push(cp);
               }
             } catch {
               // Not a directory or unreadable
@@ -379,11 +318,7 @@ export class CheckpointManager {
    * Create a deep copy of a checkpoint.
    */
   private cloneCheckpoint<T>(cp: Checkpoint<T>): Checkpoint<T> {
-    return {
-      ...cp,
-      data: JSON.parse(JSON.stringify(cp.data)),
-      metadata: cp.metadata ? { ...cp.metadata } : undefined,
-    };
+    return cloneCheckpoint(cp);
   }
 }
 
