@@ -559,3 +559,53 @@ test("29. Registry safety fields are required and malformed billingGuard never b
     assert.deepEqual(correctlyGuarded.decisions[0].reasons, ["billing_guard_excluded"]);
   `);
 });
+
+test("STRIDECTL-QUOTA-SCHEDULER-CORE-001: core planning is deterministic with injected clock/telemetry", async () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import {
+      planQuotaFanoutCore,
+      recordPoolOutcomeCore,
+      evaluateResourceGate,
+      evaluatePoolPacing,
+      resolveNextResetAt,
+      DEFAULT_RESOURCE_GATE_CONFIG,
+    } from "./src/runtime/quota-scheduler-core.ts";
+
+    const policy = { pool: "p1", executor: "opencode", cadence: "rate_limit_only", billingGuard: false, limitKnown: false };
+    const telemetry = { freeMemoryMb: 8192, loadAvg1m: 0.1, cpuCount: 8, platform: "linux" };
+    const gate = evaluateResourceGate(telemetry, 0);
+    assert.equal(gate.allowed, true);
+    assert.equal(evaluateResourceGate(telemetry, DEFAULT_RESOURCE_GATE_CONFIG.maxConcurrentProcesses).reason, "resource_gate_busy");
+    assert.deepEqual(evaluatePoolPacing(policy, null, 1000), {
+      verdict: "rate_limit_only", reason: "provider_quota_available", nextEligibleAt: null,
+    });
+    assert.equal(resolveNextResetAt("rate_limit_only", 1000), null);
+    assert.equal(resolveNextResetAt("5h", 1000), new Date(1000 + 5 * 60 * 60 * 1000).toISOString());
+
+    const plan = planQuotaFanoutCore(
+      [{ id: "w1", readOnly: true }],
+      { policies: [policy], observations: {}, hostTelemetry: telemetry, nowMs: 1000 }
+    );
+    assert.equal(plan.nowMs, new Date(1000).toISOString());
+    assert.equal(plan.gate.allowed, true);
+    assert.equal(plan.decisions.length, 1);
+    assert.equal(plan.decisions[0].pool, "p1");
+
+    const failed1 = recordPoolOutcomeCore(
+      { pool: "p1", consecutiveFailures: 0, cooldownUntil: null, callsIn5hWindow: 0, oldestCallAtMs: null },
+      { status: "failed" },
+      1000
+    );
+    assert.equal(failed1.consecutiveFailures, 1);
+    assert.equal(failed1.cooldownUntil, new Date(1000 + 60_000).toISOString());
+    assert.equal(failed1.oldestCallAtMs, 1000);
+    const failed2 = recordPoolOutcomeCore(failed1, { status: "failed" }, 2000);
+    assert.equal(failed2.cooldownUntil, new Date(2000 + 120_000).toISOString());
+    const ok = recordPoolOutcomeCore(failed2, { status: "ok" }, 3000);
+    assert.equal(ok.consecutiveFailures, 0);
+    assert.equal(ok.cooldownUntil, null);
+    assert.equal(ok.callsIn5hWindow, 3);
+  `;
+  await runTs(script);
+});
