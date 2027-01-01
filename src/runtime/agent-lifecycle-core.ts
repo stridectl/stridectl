@@ -7,6 +7,8 @@
  * owns the agent map, bus/registry ports, the clock and id generation.
  */
 
+import type { AgentRegistryEntry } from "./registry.js";
+
 /** Lifecycle state of a managed agent. */
 export type AgentLifecycleState = "running" | "paused" | "terminated";
 
@@ -203,22 +205,22 @@ export function registryStatusForState(state: AgentLifecycleState): AgentLifecyc
 }
 
 /** Registry entry registered on spawn. */
-export function buildSpawnRegistryEntry(internal: InternalAgent) {
+export function buildSpawnRegistryEntry(internal: InternalAgent): Omit<AgentRegistryEntry, "registeredAt"> {
   return {
     agentId: internal.id,
-    backendId: "opencode",
+    backendId: "opencode" as const,
     capabilities: internal.capabilities as any,
-    status: "running" as const,
+    status: "running",
     metadata: { ...internal.metadata, name: internal.name, role: internal.role },
   };
 }
 
 /** Registry entry re-registered on a state transition. */
 export function buildTransitionRegistryEntry(
-  registryEntry: { status: string; metadata?: Record<string, unknown> },
+  registryEntry: AgentRegistryEntry,
   agent: InternalAgent,
   newState: AgentLifecycleState
-) {
+): Omit<AgentRegistryEntry, "registeredAt"> {
   return {
     ...registryEntry,
     status: registryStatusForState(newState),

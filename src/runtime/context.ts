@@ -39,6 +39,12 @@ import {
 
 export type { ContextStatus, SessionContext } from "./context-core.js";
 
+export interface ContextManagerOptions {
+  homeDir?: string;
+  defaultIdleTtlMs?: number;
+  nowMs?: () => number;
+}
+
 export class SessionContextManager {
   private readonly homeDir: string;
   private readonly defaultIdleTtlMs: number;
