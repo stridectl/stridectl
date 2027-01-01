@@ -59,6 +59,15 @@ export const BACKEND_SPECS: Record<BackendId, BackendSpec> = {
       req.prompt,
     ],
   },
+  "openrouter-http": {
+    id: "openrouter-http",
+    binary: "",
+    headlessCapabilities: ["json_stream"],
+    envIndicators: ["OPENROUTER_API_KEY"],
+    configIndicators: () => [],
+    profileConfigPaths: () => [],
+    buildExecArgs: () => [],
+  },
   codex: {
     id: "codex",
     binary: "codex",

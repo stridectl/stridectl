@@ -556,7 +556,7 @@ function sanitizeDiscovery(
 function sanitizeAuth(auth: AuthStatus | null): SafeAuthStatus | null {
   if (!auth || typeof auth !== "object") return null;
   const validStates = ["configured", "unconfigured", "unknown"] as const;
-  const validMethods = ["native_env", "native_config", "none"] as const;
+  const validMethods = ["native_env", "native_config", "keystore", "none"] as const;
   const validSources = ["keystore", "env", "config", "none"] as const;
   const state = validStates.includes(auth.state) ? auth.state : "invalid";
   const method = validMethods.includes(auth.method) ? auth.method : "invalid";

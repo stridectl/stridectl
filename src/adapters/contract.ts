@@ -7,7 +7,7 @@
  * or extracts/replaces native provider credentials.
  */
 
-export type BackendId = "opencode" | "codex" | "goose";
+export type BackendId = "opencode" | "codex" | "goose" | "openrouter-http";
 
 export type HeadlessCapability =
   | "structured_sdk"
@@ -27,10 +27,10 @@ export type AuthState = "configured" | "unconfigured" | "unknown";
 
 export interface AuthStatus {
   state: AuthState;
-  /** Always true: provider authentication is delegated to the native CLI. */
-  delegated: true;
+  /** True for native CLI delegation; false for direct HTTP providers such as OpenRouter. */
+  delegated: boolean;
   /** Non-invasive signal source; never includes secret values. */
-  method: "native_env" | "native_config" | "none";
+  method: "native_env" | "native_config" | "keystore" | "none";
   /**
    * Effective credential provenance. "keystore" = StrideCtl BYOK keystore
    * (~/.stridectl/keys.json) supplies the value at spawn instead of the

@@ -28,6 +28,9 @@ export async function prepareEngineSpawn(opts: {
   const profileName = (opts.profile || "default").replace(/[^a-zA-Z0-9_-]/g, "-");
   const rootProfileDir = join(baseDir, "profiles", profileName);
 
+  if (engine === "openrouter-http") {
+    throw new Error("openrouter_http_not_spawnable")
+  }
   const baseEnv: Record<string, string> = {
     PATH: engine === "opencode" ? (process.env.PATH ?? "") : `${join(baseDir, "bin")}:${process.env.PATH ?? ""}`,
     ...(opts.extraEnv ?? {}),
